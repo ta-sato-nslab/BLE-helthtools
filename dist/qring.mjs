@@ -8,7 +8,9 @@ const commands = {
   battery: [0x03],
   heartStart: [0x69, 0x01, 0x01],
   heartContinue: [0x69, 0x01, 0x03],
-  heartStop: [0x6a, 0x01]
+  heartStop: [0x6a, 0x01],
+  oxygenStart: [0x69, 0x03, 0x01],
+  oxygenStop: [0x6a, 0x03]
 }
 
 function checksum(bytes) {
@@ -25,9 +27,10 @@ export function qringRequest(command) {
 
 export function parseQringReply(view, mode) {
   const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
-  const expected = mode === 'battery' ? 0x03 : mode === 'heart' ? 0x69 : null
+  const kind = {heart:1, oxygen:3}[mode]
+  const expected = mode === 'battery' ? 0x03 : kind ? 0x69 : null
   const result = (status, summary, readings = []) => ({status, summary, readings})
-  if (bytes[0] !== expected || (mode === 'heart' && bytes[1] !== 1)) {
+  if (bytes[0] !== expected || (kind && bytes[1] !== kind)) {
     return result('raw', 'QRing 通知')
   }
   if (bytes.length !== 16 || bytes[15] !== checksum(bytes)) {
@@ -41,8 +44,10 @@ export function parseQringReply(view, mode) {
     ])
   }
   if (bytes[2] !== 0) return result('error', 'QRing 測定エラー ' + bytes[2])
-  if (bytes[3] === 0) return result('pending', 'QRing 心拍測定中')
-  return result('ok', 'QRing 心拍 ' + bytes[3] + ' bpm', [{metric:'heartRate', value:bytes[3], unit:'bpm'}])
+  if (bytes[3] === 0) return result('pending', 'QRing 有効値待ち')
+  if (mode === 'oxygen' && bytes[3] > 100) return result('invalid', 'QRing SpO₂ が範囲外です')
+  const [metric, label, unit] = mode === 'oxygen' ? ['oxygen','SpO₂','%'] : ['heartRate','心拍','bpm']
+  return result('ok', 'QRing ' + label + ' ' + bytes[3] + ' ' + unit, [{metric, value:bytes[3], unit}])
 }
 
 export function recordHeartNotification(result, status, elapsedMs) {

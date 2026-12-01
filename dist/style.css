@@ -577,3 +577,13 @@ td code,.uuid {
     min-height:42px;
   }
 }
+
+#qring-results td {
+  white-space: nowrap;
+}
+#qring-results tr > :first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--panel);
+}

@@ -14,7 +14,9 @@ test('QRing only builds the supported battery and heart rate commands', () => {
     ['battery', [0x03,0,0], 0x03],
     ['heartStart', [0x69,1,1], 0x6b],
     ['heartContinue', [0x69,1,3], 0x6d],
-    ['heartStop', [0x6a,1,0], 0x6b]
+    ['heartStop', [0x6a,1,0], 0x6b],
+    ['oxygenStart', [0x69,3,1], 0x6d],
+    ['oxygenStop', [0x6a,3,0], 0x6d]
   ]) {
     const bytes = qringRequest(command)
     assert.equal(bytes.length, 16)
@@ -55,4 +57,12 @@ test('comparison summarizes notifications independently of valid BPM samples', (
     firstNotificationMs:280,lastNotificationMs:30_400,
     firstSampleMs:25_800,lastSampleMs:30_000,samples:2,samplesAfter30s:1
   })
+})
+
+test('SpO₂ responses match the active metric and preserve pending and error states', () => {
+  assert.deepEqual(parseQringReply(frame(0x69,3,0,98),'oxygen').readings, [{metric:'oxygen',value:98,unit:'%'}])
+  assert.equal(parseQringReply(frame(0x69,1,0,80),'oxygen').status,'raw')
+  assert.equal(parseQringReply(frame(0x69,3,0,0),'oxygen').status,'pending')
+  assert.equal(parseQringReply(frame(0x69,3,0,101),'oxygen').status,'invalid')
+  assert.equal(parseQringReply(frame(0x69,3,2,0),'oxygen').status,'error')
 })

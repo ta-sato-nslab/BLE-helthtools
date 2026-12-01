@@ -37,9 +37,10 @@
     <section class="panel" id="qring-controls" hidden>
       <div class="section-head">
         <div><h2>QRing互換テスト</h2><p id="qring-status" aria-live="polite">電池応答で通信形式を確認します。</p></div>
-        <div class="actions"><button id="qring-battery">電池残量を確認</button><button id="qring-start">通常測定</button><button id="qring-continue">Continueありで測定</button><button id="qring-stop">心拍測定を停止</button></div>
+        <div class="actions"><button id="qring-battery">電池残量を確認</button><button id="qring-start">通常測定</button><button id="qring-continue">Continueありで測定</button><button id="qring-stop">試験を停止</button></div>
       </div>
-      <p class="hint">どちらも最大60秒です。Continueありでは開始25秒後に継続コマンドを1回送ります。装着状態と画面の表示を保ったまま比較してください。</p>
+      <div class="actions hint"><button id="qring-repeat">心拍を3回自動測定</button><button id="qring-oxygen">SpO₂を試す</button></div>
+      <p class="hint">1回につき最大60秒。Continueは開始25秒後に1回送信します。自動測定は、心拍取得後に通知が4秒途切れるか60秒経過すると停止し、2秒後に次の測定を始めます。比較中は画面を表示したままにしてください。</p>
       <div class="table-scroll" id="qring-results"></div>
     </section>
     <section class="panel graph">
