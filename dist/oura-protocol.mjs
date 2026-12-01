@@ -44,6 +44,11 @@ export function heartSample({subtag,payload}) {
   return {ibiMs,bpm:Math.floor(60_000 / ibiMs)}
 }
 
+export function registerKeyFrame(key) {
+  if (key.length !== 16) throw new Error('認証キーは16バイトです。')
+  return Uint8Array.of(0x24,0x10,...key)
+}
+
 export async function authenticateFrame(key,nonce) {
   if (key.length !== 16 || nonce.length !== 15) throw new Error('認証キーまたはチャレンジの長さが不正です。')
   // With a zero IV, the first CBC block is AES applied to the single PKCS#7-padded nonce block.

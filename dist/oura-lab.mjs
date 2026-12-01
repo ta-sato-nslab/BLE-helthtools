@@ -1,8 +1,21 @@
 import { OURA_SERVICE, OURA_WRITE, OURA_NOTIFY, commands, decodeFrames, firmwareInfo, batteryInfo,
-  heartSample, authenticateFrame, temperatureRequest, eventTime, temperatureReadings } from './oura-protocol.mjs'
+  heartSample, authenticateFrame, registerKeyFrame, temperatureRequest, eventTime, temperatureReadings } from './oura-protocol.mjs'
 
 const byId = id => document.getElementById('oura-' + id)
 const hexByte = value => value.toString(16).padStart(2,'0').toUpperCase()
+const keyPrefix = 'ble-wearable-lab:oura-key:'
+const validKey = value => typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value)
+function downloadJson(name,data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}))
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  document.body.append(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url),1000)
+}
+
 const seconds = ms => (ms / 1000).toFixed(1) + ' 秒'
 function authRequired(frame) {
   return frame.subtag === 0x2f && frame.payload[1] === 1
@@ -32,6 +45,10 @@ class OuraLab {
       firmware:() => this.run(() => this.identify()),
       battery:() => this.run(() => this.readBattery()),
       auth:() => this.run(() => this.authenticate()),
+      'saved-auth':() => this.run(() => this.authenticate(this.savedKey?.key)),
+      register:() => this.run(() => this.register()),
+      'key-export':() => this.exportKey(),
+      'key-import':() => byId('key-file').click(),
       start:() => this.run(() => this.startHeart()),
       stop:() => this.stopHeart('手動停止'),
       temperature:() => this.run(() => this.readTemperature()),
@@ -41,6 +58,12 @@ class OuraLab {
     for (const [id,action] of Object.entries(actions)) {
       byId(id).addEventListener('click',() => Promise.resolve(action()).catch(error => this.message(error.message,true)))
     }
+    byId('reset-confirm').addEventListener('change',() => this.render())
+    byId('key-file').addEventListener('change',async event => {
+      const file = event.target.files[0]
+      event.target.value = ''
+      if (file) await this.run(() => this.importKey(file))
+    })
     document.addEventListener('visibilitychange',() => {
       if (document.hidden && this.trial?.active) this.stopHeart('画面非表示').catch(error => this.message(error.message,true))
     })
@@ -73,6 +96,14 @@ class OuraLab {
     for (const id of ['firmware','battery','auth','start','temperature']) byId(id).disabled = !this.connected || !!blocked
     for (const id of ['start','temperature']) byId(id).disabled ||= !this.authenticated
     byId('key').disabled = !this.connected || !!blocked
+    byId('saved-auth').disabled = !this.connected || !!blocked || !this.savedKey
+    byId('reset-confirm').disabled = !this.connected || !!blocked || this.authenticated
+    byId('register').disabled = byId('reset-confirm').disabled || !byId('reset-confirm').checked
+    byId('key-export').disabled = !this.savedKey
+    byId('key-import').disabled = !this.connected || !!blocked
+    byId('key-status').textContent = this.savedKey
+      ? this.savedKey.verified ? 'このリングのキーを保存済みです。' : 'キーを保存済みです。リングでの認証結果は未確認です。'
+      : this.device?.id ? 'このリングの保存済みキーはありません。' : 'リングを選ぶと保存済みキーを確認できます。'
     byId('duration').disabled = !!blocked
     byId('stop').disabled = !this.trial?.active || !!this.trial.stopping
     byId('auth-state').textContent = this.authenticated ? '認証済み' : '未認証'
@@ -101,6 +132,8 @@ class OuraLab {
     const options = byId('all').checked ? {acceptAllDevices:true,optionalServices:[OURA_SERVICE]} : {filters:[{services:[OURA_SERVICE]}]}
     const device = await navigator.bluetooth.requestDevice(options)
     this.device = device
+    this.savedKey = this.loadKey()
+    byId('reset-confirm').checked = false
     this.info = null
     this.battery = null
     this.trial = null
@@ -138,6 +171,7 @@ class OuraLab {
     this.receiver = null
     this.authenticated = false
     byId('key').value = ''
+    byId('reset-confirm').checked = false
     this.pending?.reject(new Error('BLE接続が切れました。'))
   }
 
@@ -185,7 +219,7 @@ class OuraLab {
 
   receive(view) {
     for (const frame of decodeFrames(view)) {
-      if (frame.tag === 0x2f && [0x2b,0x2c,0x2d,0x2e].includes(frame.subtag)) {
+      if (frame.tag === 0x25 || (frame.tag === 0x2f && [0x2b,0x2c,0x2d,0x2e].includes(frame.subtag))) {
         if (this.pending?.match(frame)) this.pending.resolve(frame)
         continue
       }
@@ -220,23 +254,85 @@ class OuraLab {
     this.message('電池残量を取得しました。')
     this.event('電池残量 ' + this.battery.percent + '%')
   }
-  async authenticate() {
+  loadKey() {
+    if (!this.device?.id) return null
+    try {
+      const item = JSON.parse(localStorage.getItem(keyPrefix + this.device.id))
+      if (item && validKey(item.key)) return {key:item.key,verified:item.verified === true}
+    } catch { /* Unavailable storage does not prevent manual authentication. */ }
+    return null
+  }
+
+  saveKey(key,verified) {
+    const entry = {key:key.toLowerCase(),verified}
+    if (!this.device?.id) throw new Error('リングを選び直してください。')
+    try { localStorage.setItem(keyPrefix + this.device.id,JSON.stringify(entry)) }
+    catch { throw new Error('認証キーをローカルストレージに保存できませんでした。') }
+    this.savedKey = entry
+  }
+
+  exportKey() {
+    if (this.savedKey) downloadJson('oura-key-backup.json',{format:'ble-wearable-lab-oura-key',version:1,key:this.savedKey.key})
+  }
+
+  async importKey(file) {
+    if (file.size > 2048) throw new Error('OuraキーバックアップJSONを指定してください。')
+    const device = this.device
+    let data
+    try { data = JSON.parse(await file.text()) }
+    catch { throw new Error('キーバックアップのJSONを読み取れませんでした。') }
+    if (data?.format !== 'ble-wearable-lab-oura-key' || data.version !== 1 || !validKey(data.key)) {
+      throw new Error('有効なOuraキーバックアップではありません。')
+    }
+    if (!this.connected || this.device !== device) throw new Error('リングに接続し直してください。')
+    await this.authenticate(data.key)
+  }
+
+  async register() {
+    if (!this.connected || !byId('reset-confirm').checked || this.authenticated) return
+    byId('reset-confirm').checked = false
+    // Keep the same key if a previous registration reply was lost.
+    const key = this.savedKey ? Uint8Array.from(this.savedKey.key.match(/../g),byte => Number.parseInt(byte,16))
+      : crypto.getRandomValues(new Uint8Array(16))
+    const input = Array.from(key,hexByte).join('')
+    try {
+      this.saveKey(input,false)
+      const frame = registerKeyFrame(key)
+      let reply
+      try { reply = await this.request(frame,packet => packet.tag === 0x25 || authRequired(packet)) }
+      catch { throw new Error('登録応答を確認できませんでした。再接続し「保存済みキーで認証」をお試しください。') }
+      finally { frame.fill(0) }
+      if (authRequired(reply) || reply.payload[0] !== 0) {
+        throw new Error('リングが初回登録を受理しませんでした。リセット後に再セットアップ済みか確認してください。')
+      }
+      this.event('リングから初回キー登録の応答あり')
+      try { await this.authenticate(input,true) }
+      catch {
+        throw new Error('キー登録応答はありましたが、認証完了は未確認です。再接続し「保存済みキーで認証」をお試しください。')
+      }
+    } finally { key.fill(0) }
+  }
+
+  async authenticate(suppliedKey,remember = byId('remember').checked) {
     const field = byId('key')
-    const input = field.value.trim()
+    const input = suppliedKey ?? field.value.trim()
     field.value = ''
-    if (!/^[a-f0-9]{32}$/i.test(input)) throw new Error('既存の認証キーを16バイトのHEX（32桁）で入力してください。')
+    if (!validKey(input)) throw new Error('認証キーを16バイトのHEX（32桁）で入力してください。')
     const key = Uint8Array.from(input.match(/../g),byte => Number.parseInt(byte,16))
     this.authenticated = false
     try {
       const challenge = await this.request(commands.nonce,frame => frame.subtag === 0x2c)
       const encrypted = await authenticateFrame(key,challenge.payload.subarray(1))
-      const result = await this.request(encrypted,frame => frame.subtag === 0x2e)
-      if (result.payload[1] !== 0) throw new Error('リングが認証を受理しませんでした。コード ' + hexByte(result.payload[1] ?? 255))
+      try {
+        const result = await this.request(encrypted,frame => frame.subtag === 0x2e)
+        if (result.payload[1] !== 0) throw new Error('リングが認証を受理しませんでした。コード ' + hexByte(result.payload[1] ?? 255))
+      } finally { encrypted.fill(0) }
       this.authenticated = true
       this.message('アプリ認証に成功しました。')
       this.event('アプリ認証に成功')
+      if (remember || (!this.savedKey?.verified && this.savedKey?.key === input.toLowerCase())) this.saveKey(input,true)
     } catch (error) {
-      this.event('アプリ認証に失敗')
+      if (!this.authenticated) this.event('アプリ認証に失敗')
       throw error
     } finally { key.fill(0) }
   }
@@ -359,15 +455,7 @@ class OuraLab {
     }
   }
   download() {
-    const file = new Blob([JSON.stringify(this.report(),null,2)],{type:'application/json'})
-    const url = URL.createObjectURL(file)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = 'oura-ble-verification.json'
-    document.body.append(anchor)
-    anchor.click()
-    anchor.remove()
-    setTimeout(() => URL.revokeObjectURL(url),1000)
+    downloadJson('oura-ble-verification.json',this.report())
   }
 }
 

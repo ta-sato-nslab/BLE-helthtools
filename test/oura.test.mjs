@@ -41,7 +41,7 @@ test('Oura temperature uses bounded, cursor-addressed reads and keeps raw time',
   assert.deepEqual(temperatureReadings(decodeFrames(view('460678563412ff7f'))[0]),[])
 })
 
-test('Oura lab verifies the existing key, samples heart rate, restores mode, and reads temperature', async t => {
+test('Oura lab registers a reset ring, saves and restores keys, and keeps credentials out of diagnostics', async t => {
   const {mountOuraLab} = await import('../dist/oura-lab.mjs')
   const {OURA_SERVICE,OURA_WRITE,OURA_NOTIFY} = await import('../dist/oura-protocol.mjs')
   const fields = new Map()
@@ -56,11 +56,20 @@ test('Oura lab verifies the existing key, samples heart rate, restores mode, and
     receiver.dispatchEvent(new Event('characteristicvaluechanged'))
   }
   const written = []
+  const storage = new Map()
+  let ringKey
+  const storageKey = 'ble-wearable-lab:oura-key:test-ring'
+  let allowSave = true
   const writer = {properties:{write:true},async writeValueWithResponse(bytes) {
     const command = Buffer.from(bytes).toString('hex')
     written.push(command)
     if (command === '0803000000') transmit('091202000003040301000105000cffeeddccbbaa')
     else if (command === '0c00') transmit('0d0659000001f00f')
+    else if (command.startsWith('2410')) {
+      ringKey = command.slice(4)
+      assert.deepEqual(JSON.parse(storage.get(storageKey)),{key:ringKey,verified:false})
+      transmit('250100')
+    }
     else if (command === '2f012b') transmit('2f102c102030405060708090a0b0c0d0e0f0')
     else if (command.startsWith('2f112d')) transmit('2f022e00')
     else if (command === '2f03220203' || command === '2f03220201') transmit('2f03230200')
@@ -68,6 +77,7 @@ test('Oura lab verifies the existing key, samples heart rate, restores mode, and
     else throw new Error('Unexpected command')
   }}
   const device = new EventTarget()
+  device.id = 'test-ring'
   device.gatt = {
     connected:false,async connect() { this.connected = true; return this },
     async getPrimaryService(uuid) {
@@ -75,8 +85,11 @@ test('Oura lab verifies the existing key, samples heart rate, restores mode, and
       return {async getCharacteristic(uuid) { return {[OURA_WRITE]:writer,[OURA_NOTIFY]:receiver}[uuid] }}
     }
   }
-  const doc = {hidden:false,getElementById:get,addEventListener(){},createElement:()=>({})}
-  for (const [key,value] of Object.entries({document:doc,self:doc,top:doc,isSecureContext:true,navigator:{bluetooth:{
+  const doc = {hidden:false,getElementById:get,addEventListener(){},body:{append(){}},createElement:()=>({click(){},remove(){}})}
+  for (const [key,value] of Object.entries({document:doc,self:doc,top:doc,isSecureContext:true,localStorage:{
+    getItem:key => storage.get(key) ?? null,
+    setItem(key,value) { if (!allowSave) throw new Error('storage unavailable'); storage.set(key,value) }
+  },navigator:{bluetooth:{
     async requestDevice(options) { assert.equal(options.filters[0].services[0],OURA_SERVICE); return device }
   }}})) {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis,key)
@@ -88,8 +101,35 @@ test('Oura lab verifies the existing key, samples heart rate, restores mode, and
   await lab.identify()
   await lab.readBattery()
   assert.equal(lab.battery.percent,89)
-  get('oura-key').value = '000102030405060708090a0b0c0d0e0f'
-  await lab.authenticate()
+  await lab.register()
+  assert.ok(!ringKey)
+  get('oura-reset-confirm').checked = true
+  allowSave = false
+  await assert.rejects(lab.register(),/ローカルストレージ/)
+  assert.ok(!ringKey)
+  allowSave = true
+  get('oura-reset-confirm').checked = true
+  await lab.register()
+  assert.match(ringKey,/^[a-f0-9]{32}$/)
+  assert.deepEqual(JSON.parse(storage.get(storageKey)),{key:ringKey,verified:true})
+  const originalCreateUrl = URL.createObjectURL
+  let exported
+  URL.createObjectURL = blob => { exported = blob; return originalCreateUrl(blob) }
+  try { lab.exportKey() } finally { URL.createObjectURL = originalCreateUrl }
+  assert.equal(JSON.parse(await exported.text()).key,ringKey)
+  lab.disconnected()
+  const reopened = mountOuraLab()
+  await reopened.connect()
+  assert.deepEqual(reopened.savedKey,{key:ringKey,verified:true})
+  get('oura-remember').checked = true
+  await reopened.authenticate(reopened.savedKey.key)
+  storage.delete(storageKey)
+  await reopened.importKey(exported)
+  assert.deepEqual(JSON.parse(storage.get(storageKey)),{key:ringKey,verified:true})
+  await assert.rejects(reopened.importKey(new Blob(['{"key":false}'])),/有効なOura/)
+  reopened.disconnected()
+  await lab.connect()
+  await lab.authenticate(lab.savedKey.key)
   assert.equal(get('oura-key').value,'')
   assert.equal(lab.authenticated,true)
   get('oura-duration').value = '30'
@@ -101,6 +141,6 @@ test('Oura lab verifies the existing key, samples heart rate, restores mode, and
   assert.equal(report.measurement.samples[0].bpm,70)
   assert.equal(report.temperature[0].celsius,34.36)
   assert.deepEqual(written.slice(-3),['2f03220203','2f03220201','10090000000020ffffffff'])
-  assert.ok(!JSON.stringify(report).includes('00010203'))
-  assert.deepEqual(Object.keys(report.packets).filter(tag=>['2F 2C','2F 2E'].includes(tag)),[])
+  assert.ok(!JSON.stringify(report).includes(ringKey))
+  assert.deepEqual(Object.keys(report.packets).filter(tag=>['25','2F 2C','2F 2E'].includes(tag)),[])
 })

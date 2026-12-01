@@ -85,7 +85,7 @@
         <div class="actions"><button id="oura-connect" class="primary">リングを選択</button><button id="oura-disconnect" disabled>切断</button></div>
       </div>
       <label class="check"><input type="checkbox" id="oura-all">一覧に出ないときは、すべてのBLE機器を表示</label>
-      <p class="hint">Android版Chromeで開き、公式Ouraアプリの接続を切ってから試します。OSがペア設定を求めた場合は、お使いのリングか確認してください。</p>
+      <p class="hint">Android版Chromeで開き、公式Ouraアプリの接続を切ってから試します。リセット前のペア設定がAndroidに残っている場合は削除してください。Chromeでリングを選び、OSのペア設定が出たら対象を確認して承認します。</p>
       <div class="actions hint">
         <button id="oura-firmware" disabled>機器情報を取得</button>
         <button id="oura-battery" disabled>電池残量を取得</button>
@@ -97,8 +97,22 @@
       <div class="settings oura-key-settings">
         <label>既存の認証キー<input id="oura-key" type="password" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="16バイトのHEX（32桁）" disabled></label>
         <button id="oura-auth" disabled>認証する</button>
+        <button id="oura-saved-auth" disabled>保存済みキーで認証</button>
       </div>
-      <p>すでに手元にあるリングのキーを使います。キーはブラウザー内の認証処理に使い、入力欄は送信時に消去します。</p>
+      <label class="check"><input id="oura-remember" type="checkbox" checked>認証に成功したキーをこのブラウザーに保存する</label>
+      <details>
+        <summary>ファクトリーリセット後の初回登録</summary>
+        <p class="hint">公式Ouraアプリで再セットアップする前に、ここから登録します。ブラウザーが16バイトのキーを生成し、リングに登録します。</p>
+        <label class="check"><input id="oura-reset-confirm" type="checkbox">接続中のリングはファクトリーリセット済みで、再セットアップしていません</label>
+        <div class="actions hint"><button id="oura-register" class="secondary" disabled>初回キーを登録して認証</button></div>
+      </details>
+      <p id="oura-key-status" class="hint" role="status">リングを選ぶと保存済みキーを確認できます。</p>
+      <div class="actions hint">
+        <button id="oura-key-export" disabled>キーバックアップを保存</button>
+        <button id="oura-key-import" disabled>キーバックアップを読み込む</button>
+        <input id="oura-key-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <p class="hint">キーはこのブラウザーのローカルストレージに保存されます。バックアップJSONにはキーが平文で入ります。検証結果のコピーやJSONには含まれません。</p>
     </section>
     <div class="metrics oura-metrics">
       <div class="metric"><h2>心拍（BPM）</h2><strong id="oura-bpm">—</strong></div>
