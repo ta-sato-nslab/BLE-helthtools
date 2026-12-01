@@ -41,6 +41,25 @@ export function sliceWindow(points, nowMs = Date.now(), windowMs = 60_000) {
   return points.filter(p => p.t >= cutoff && p.t <= nowMs + 1000)
 }
 
+/**
+ * 心拍グラフの縦軸レンジを計算する（基本 55〜110 固定）。
+ * 渡された複数系列（1台または2台分）のいずれかの値が範囲外になった場合、
+ * 両方のグラフで共通して使えるよう連動して縦軸を拡張する。
+ */
+export function computeHeartRateRange(seriesList, { baseMin = 55, baseMax = 110, step = 5 } = {}) {
+  let minY = baseMin
+  let maxY = baseMax
+  for (const series of seriesList ?? []) {
+    for (const pt of series ?? []) {
+      const v = typeof pt === 'number' ? pt : pt?.v
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue
+      if (v < minY) minY = Math.max(0, Math.floor((v - 2) / step) * step)
+      if (v > maxY) maxY = Math.ceil((v + 2) / step) * step
+    }
+  }
+  return { minY, maxY }
+}
+
 /** 数値配列の統計サマリーを返す */
 export function numericStats(values) {
   const valid = values.filter(v => typeof v === 'number' && Number.isFinite(v))

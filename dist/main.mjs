@@ -7,6 +7,7 @@ import {
   normalizeLabels,
   heartZone,
   sliceWindow,
+  computeHeartRateRange,
   numericStats,
   summarizeSession,
   filterSessions,
@@ -340,7 +341,7 @@ function slotsForLiveMode() {
 }
 
 // ---- 個別60秒グラフ描画（1系列専用でスッキリ見やすく） ----
-function drawSingleChart(canvas, points, { color, unit = 'BPM', windowMs = WINDOW_MS, nowMs = Date.now() } = {}) {
+function drawSingleChart(canvas, points, { color, unit = 'BPM', windowMs = WINDOW_MS, nowMs = Date.now(), yRange = null } = {}) {
   if (!canvas) return
   const rect = canvas.getBoundingClientRect()
   if (!rect.width || !rect.height) return
@@ -361,16 +362,22 @@ function drawSingleChart(canvas, points, { color, unit = 'BPM', windowMs = WINDO
   const gridColor = cssVar('--chart-grid') || 'rgba(0,0,0,0.1)'
   const textColor = cssVar('--chart-text') || '#666'
 
-  const vals = points.map(p => p.v)
-  let minY = vals.length ? Math.min(...vals) : 50
-  let maxY = vals.length ? Math.max(...vals) : 130
-  if (minY === maxY) {
-    minY -= 8
-    maxY += 8
+  let minY, maxY
+  if (yRange && Number.isFinite(yRange.minY) && Number.isFinite(yRange.maxY) && yRange.maxY > yRange.minY) {
+    minY = yRange.minY
+    maxY = yRange.maxY
   } else {
-    const margin = Math.max(3, (maxY - minY) * 0.16)
-    minY = Math.floor(minY - margin)
-    maxY = Math.ceil(maxY + margin)
+    const vals = points.map(p => p.v)
+    minY = vals.length ? Math.min(...vals) : 55
+    maxY = vals.length ? Math.max(...vals) : 110
+    if (minY === maxY) {
+      minY -= 8
+      maxY += 8
+    } else {
+      const margin = Math.max(3, (maxY - minY) * 0.16)
+      minY = Math.floor(minY - margin)
+      maxY = Math.ceil(maxY + margin)
+    }
   }
 
   // 横グリッド＋Y軸ラベル
@@ -554,6 +561,11 @@ function updateLiveCards() {
   const targetSlots = ensureLiveCardStructure()
   const nowMs = Date.now()
 
+  // 心拍モード時は表示中すべてのデバイスの直近60秒データから共通の縦軸レンジ（55〜110固定＋連動拡張）を算出
+  const sharedHeartRange = liveMode === 'heart'
+    ? computeHeartRateRange(targetSlots.map(s => sliceWindow(liveData[s].heartRate, nowMs, WINDOW_MS)))
+    : null
+
   for (const slot of targetSlots) {
     const ref = cardRefs.get(slot)
     if (!ref) continue
@@ -633,7 +645,7 @@ function updateLiveCards() {
     ref.unit.textContent = unitText
 
     const color = isY27 ? (cssVar('--y27-color') || '#ff4f7b') : (cssVar('--oura-color') || '#00b4d8')
-    drawSingleChart(ref.canvas, series, { color, unit: unitText, nowMs })
+    drawSingleChart(ref.canvas, series, { color, unit: unitText, nowMs, yRange: sharedHeartRange })
   }
 }
 
@@ -962,11 +974,13 @@ async function openSessionDialog(sessionId) {
 
   $('session-dialog').showModal()
 
+  // 過去ログ詳細でも2台の心拍グラフの縦軸を連動統一（55〜110固定＋範囲外連動拡張）
+  const sharedDialogRange = computeHeartRateRange(chartJobs.map(j => j.pts))
   for (const job of chartJobs) {
     const endT = Math.max(...job.pts.map(p => p.t))
     const span = job.pts.length > 1 ? Math.max(10_000, endT - Math.min(...job.pts.map(p => p.t))) : 60_000
     const color = job.slot === 'y27' ? (cssVar('--y27-color') || '#ff4f7b') : (cssVar('--oura-color') || '#00b4d8')
-    drawSingleChart(job.canvas, job.pts, { color, unit: 'BPM', windowMs: span, nowMs: endT })
+    drawSingleChart(job.canvas, job.pts, { color, unit: 'BPM', windowMs: span, nowMs: endT, yRange: sharedDialogRange })
   }
 }
 

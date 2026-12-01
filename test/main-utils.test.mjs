@@ -4,6 +4,7 @@ import {
   normalizeLabels,
   heartZone,
   sliceWindow,
+  computeHeartRateRange,
   summarizeSession,
   filterSessions,
   buildCsv,
@@ -36,6 +37,13 @@ test('sliceWindow keeps only points within the last 60 seconds', () => {
     { t: 40_000, v: 75 },
     { t: 99_500, v: 88 },
   ])
+})
+
+test('computeHeartRateRange fixes Y axis to 55..110 and expands jointly when either device exceeds bounds', () => {
+  assert.deepEqual(computeHeartRateRange([[{ v: 68 }, { v: 95 }], [{ v: 60 }, { v: 105 }]]), { minY: 55, maxY: 110 })
+  assert.deepEqual(computeHeartRateRange([[{ v: 72 }], [{ v: 124 }]]), { minY: 55, maxY: 130 })
+  assert.deepEqual(computeHeartRateRange([[{ v: 47 }], [{ v: 80 }]]), { minY: 45, maxY: 110 })
+  assert.deepEqual(computeHeartRateRange([[{ v: 49 }], [{ v: 131 }]]), { minY: 45, maxY: 135 })
 })
 
 test('summarizeSession separates dual-device readings by slot and wearer label', () => {
