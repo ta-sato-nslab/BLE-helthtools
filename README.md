@@ -8,11 +8,19 @@ Android 版 Chrome の Web Bluetooth API から BLE ウェアラブルに接続�
 - 標準 Heart Rate Service の心拍通知（8/16 bit BPM）と通知に含まれる RR 間隔の解析。
 - Battery Service の残量、Device Information Service の公開情報、Pulse Oximeter Service の対応データ確認。
 - 許可された GATT サービス／Characteristic の探索と、汎用 read / notify および HEX 生ログ。
-- QRing 系候補サービスの認識と生ログ記録。互換性を実機で確認するまでは独自コマンドや履歴取得を行いません。
+- QRing 系サービスの認識と生ログ記録。対応する書込・通知特性が見つかった場合は電池問い合わせを試せます。COLMI R02 形式の電池応答が確認できた接続で、最大60秒の心拍測定を試せます。
 - 履歴画面での日付範囲指定と、結果ステータスの表示。未取得値はゼロで補完しません。
 - デモモード、ブラウザー内ローカル保存、セッション表示・削除・CSV/JSON エクスポート。
 
 実装済みプロトコルの範囲と未検証項目は [docs/verification.md](docs/verification.md) を参照してください。
+
+## Y27 の試験手順
+
+1. Android 版 Chrome でサイトを開き、QRing アプリ側の接続を解除します。
+2. 「QRing互換候補」または「汎用 BLE」で Y27 に接続します。
+3. ライブ画面の「QRing互換テスト」で「電池残量を確認」を押します。正常応答が返ると「心拍測定を試す」を押せます。
+4. 記録する場合は「ログ開始」を先に押します。パッチを肌に当て、「心拍測定を試す」を押します。任意で「心拍測定を停止」を押せます。
+5. 応答がない場合は、GATT の通信ログにある TX と RX を確認します。
 
 ## 起動とテスト
 
@@ -24,7 +32,7 @@ Android 版 Chrome の Web Bluetooth API から BLE ウェアラブルに接続�
 node --test test/*.test.mjs
 ```
 
-Android 版 Chrome と対象ウェアラブルでの動作確認は未完了です。ローカルの自動テスト結果は実機検証の代わりになりません。
+Android 版 Chrome で Y27 への接続と機器情報の読み取りを確認済みです。電池問い合わせと心拍試験の実機応答は未確認です。
 
 ## プライバシーとデータ
 

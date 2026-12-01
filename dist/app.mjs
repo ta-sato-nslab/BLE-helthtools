@@ -1,9 +1,10 @@
 import { parsePacket, uuid } from './protocol.mjs'
 import { SessionStore } from './storage.mjs'
+import { QRING_SERVICE, QRING_WRITE, QRING_NOTIFY, parseQringReply, qringRequest } from './qring.mjs'
 
 const $ = id => document.getElementById(id)
 const standard = [0x180d, 0x180f, 0x180a, 0x1822, 0x1809, 0x1814, 0x1816].map(value => uuid(value))
-const qring = ['6e40fff0-b5a3-f393-e0a9-e50e24dcca9e', 'de5bf728-d711-4e47-af26-65e3012a5dc7']
+const qring = [QRING_SERVICE, 'de5bf728-d711-4e47-af26-65e3012a5dc7']
 const names = new Map([...standard.map((id, index) => [id, ['Heart Rate', 'Battery', 'Device Information', 'Pulse Oximeter', 'Health Thermometer', 'Running Speed and Cadence', 'Cycling Speed and Cadence'][index]]), [qring[0], 'QRing候補 通信'], [qring[1], 'QRing候補 Big Data']])
 const metricLabels = {heartRate:'心拍数', oxygen:'血中酸素 SpO₂', rrInterval:'RR間隔', battery:'バッテリー', manufacturer:'メーカー', model:'型番', firmware:'FW', batteryStatus:'充電状態', pulseRate:'脈拍', energyExpended:'消費エネルギー'}
 const tabs = {
@@ -26,6 +27,8 @@ const emptyBatch = () => ({packets:[], readings:[], events:[]})
 let state = 'idle', device, server, started, lastReceived, requested = [], connectionMode
 let demoTimer, demoTick = 0, demoMetric, wakeLock, storageReady = false, btAvailable = '確認中'
 let liveMetric
+let qringChannel, qringProbe, qringVerified = false, qringHeart, qringTimer
+let qringStatus = '電池応答で通信形式を確認します。'
 let services = [], subscriptions = new Map(), liveSubscription = [], operation = Promise.resolve()
 let values = new Map(), series = {heartRate:[], oxygen:[]}, packets = [], summaries = {}, chartMetric = 'heartRate'
 let capture, pending = emptyBatch(), writes = Promise.resolve(), storageFailure = false, saved
@@ -89,6 +92,11 @@ function configureStatus() {
   $('subscribe-all').disabled = busy || state !== 'connected' || !allCharacteristics().some(canSubscribe)
   $('unsubscribe-all').disabled = busy || state !== 'connected' || !subscriptions.size
   $('wake').disabled = !navigator.wakeLock
+  $('qring-controls').hidden = state !== 'connected' || !qringChannel
+  $('qring-battery').disabled = busy || !!qringProbe || !!qringHeart
+  $('qring-start').disabled = busy || !!qringProbe || !!qringHeart || !qringVerified
+  $('qring-stop').disabled = busy || !qringHeart
+  if ($('qring-status').textContent !== qringStatus) $('qring-status').textContent = qringStatus
   const identity = device?.name || (device ? '名称未公開の機器' : 'Android版 Chrome で近くのデバイスを選択')
   const protocol = [values.get('manufacturer')?.value, values.get('model')?.value, values.get('firmware')?.value].filter(Boolean)
   $('device-info').textContent = [state === 'demo' ? 'シミュレーションデバイス' : identity,
@@ -193,6 +201,10 @@ async function discover() {
     if (!server?.connected) break
     services.push({uuid:service.uuid, characteristics})
   }
+  const characteristics = services.find(service => service.uuid === QRING_SERVICE)?.characteristics ?? []
+  const write = characteristics.find(item => item.uuid === QRING_WRITE && (item.properties.write || item.properties.writeWithoutResponse))
+  const receive = characteristics.find(item => item.uuid === QRING_NOTIFY && canSubscribe(item))
+  qringChannel = write && receive ? {write, receive} : null
   renderServices()
   for (const item of allCharacteristics()) {
     if (item.properties.read && [standard[1],standard[2]].includes(item.service.uuid)) await readCharacteristic(item)
@@ -201,6 +213,16 @@ async function discover() {
 }
 function disconnected() {
   if (state === 'disconnected') return
+  if (qringHeart) {
+    writeEvent('qring-stop-unknown', '切断により機器側の停止を確認できませんでした。')
+    notify('QRing心拍測定中に切断されました。機器側の停止状態は不明です。',true)
+  }
+  qringProbe?.finish(null)
+  clearTimeout(qringTimer)
+  qringHeart = null
+  qringChannel = null
+  qringVerified = false
+  qringStatus = '電池応答で通信形式を確認します。'
   writeEvent('disconnected', 'GATT接続終了')
   clearSubscriptions()
   services = []
@@ -217,7 +239,7 @@ async function reconnect() {
   catch (error) { notify(messageFor(error), true) }
   finally { busy = false; configureStatus() }
 }
-function disconnect() {
+async function disconnect() {
   if (state === 'demo') {
     clearInterval(demoTimer)
     demoMetric = null
@@ -226,7 +248,8 @@ function disconnect() {
     if (capture) stopCapture().catch(reportError)
     resetLive()
   } else if (device?.gatt.connected) {
-    device.gatt.disconnect()
+    if (qringHeart) await stopQringHeart('切断前に停止コマンドを送信しました。')
+    if (device.gatt.connected) device.gatt.disconnect()
     disconnected()
     if (capture) notify('切断を記録しました。再接続するか、ログを停止できます。')
   }
@@ -286,7 +309,11 @@ async function subscribe(item, owner) {
 }
 async function unsubscribe(item, owner) {
   const entry = subscriptions.get(item)
-  if (!entry) return true
+  if (!entry || (owner && !entry.owners.has(owner))) return true
+  if (!owner && entry.owners.has('qring')) {
+    entry.owners.delete('explorer')
+    return true
+  }
   if (owner && entry.owners.size > 1) { entry.owners.delete(owner); return true }
   try {
     if (state === 'connected') await item.stopNotifications()
@@ -311,6 +338,7 @@ async function stopMeasurement() {
   return !liveSubscription.length
 }
 async function measure(metric) {
+  if (qringHeart && !await stopQringHeart('QRingの停止コマンドを送信しました。')) return
   setChart(metric)
   if (!await stopMeasurement()) { notify('前の購読を解除できませんでした。',true); return }
   if (state === 'demo') {
@@ -324,6 +352,106 @@ async function measure(metric) {
   }
   renderServices()
   configureStatus()
+}
+async function sendQring(channel, command) {
+  if (state !== 'connected' || channel !== qringChannel) throw new Error('QRingの接続が切れました。')
+  const bytes = qringRequest(command)
+  const item = channel.write
+  const receivedAt = now()
+  const data = {receivedAt,direction:'TX',operation:command,serviceUuid:item.service.uuid,characteristicUuid:item.uuid,
+    bytes:Array.from(bytes),hex:packetHex(bytes),byteLength:bytes.length,summary:'QRing互換テスト'}
+  try {
+    if (item.properties.writeWithoutResponse) await item.writeValueWithoutResponse(bytes)
+    else await item.writeValueWithResponse(bytes)
+    addPacket({...data,parseStatus:'sent',error:null})
+  } catch (error) {
+    addPacket({...data,parseStatus:'error',error:err(error)})
+    throw error
+  }
+}
+async function probeQringBattery() {
+  const channel = qringChannel
+  if (!channel || qringHeart || qringProbe || !await subscribe(channel.receive,'qring')) return
+  if (channel !== qringChannel) return
+  qringVerified = false
+  qringStatus = '電池応答を待っています…'
+  configureStatus()
+  let finish
+  const response = new Promise(resolve => { finish = resolve })
+  qringProbe = {finish}
+  const timer = setTimeout(() => finish(null),5000)
+  try {
+    await sendQring(channel,'battery')
+    const result = await response
+    if (channel !== qringChannel) return
+    qringVerified = result?.status === 'ok'
+    qringStatus = qringVerified ? result.summary + ' · 心拍測定を試せます。'
+      : result?.summary ?? '電池応答がありませんでした。GATTの通信ログを確認してください。'
+    if (!result) writeEvent('qring-timeout','電池応答なし')
+  } catch (error) {
+    if (channel === qringChannel) qringStatus = '電池問い合わせを送信できませんでした。'
+    throw error
+  } finally {
+    clearTimeout(timer)
+    qringProbe = null
+    await unsubscribe(channel.receive,'qring')
+    renderServices()
+    configureStatus()
+  }
+}
+async function startQringHeart() {
+  const channel = qringChannel
+  if (!channel || !qringVerified || qringHeart || !await stopMeasurement()) return
+  if (!await subscribe(channel.receive,'qring') || channel !== qringChannel) return
+  qringHeart = {channel, samples:0}
+  qringStatus = '心拍を測定中。センサーを肌に当ててお待ちください。'
+  setChart('heartRate')
+  configureStatus()
+  try {
+    await sendQring(channel,'heartStart')
+    if (channel !== qringChannel) return
+    writeEvent('qring-heart-start','QRing 心拍')
+    qringTimer = setTimeout(() => queueIO(() => {
+      const samples = qringHeart?.samples
+      return stopQringHeart(samples ? '60秒の試験を終了し、停止コマンドを送信しました。'
+        : '60秒間に有効な心拍が届きませんでした。停止コマンドを送信しました。')
+    }),60_000)
+  } catch (error) {
+    if (qringHeart?.channel === channel) {
+      qringHeart = null
+      qringStatus = '心拍開始コマンドを送信できませんでした。'
+      await unsubscribe(channel.receive,'qring')
+    }
+    throw error
+  } finally {
+    renderServices()
+    configureStatus()
+  }
+}
+async function stopQringHeart(message) {
+  const test = qringHeart
+  if (!test) return true
+  clearTimeout(qringTimer)
+  try {
+    await sendQring(test.channel,'heartStop')
+  } catch (error) {
+    if (qringHeart === test) qringStatus = '停止コマンドの送信に失敗しました。もう一度停止を試せます。'
+    reportError(error)
+    configureStatus()
+    return false
+  }
+  if (qringHeart === test) {
+    qringHeart = null
+    qringStatus = message
+    writeEvent('qring-heart-stop','停止コマンド送信')
+    await unsubscribe(test.channel.receive,'qring')
+    renderServices()
+    configureStatus()
+  }
+  return true
+}
+function packetHex(bytes) {
+  return Array.from(bytes,byte => byte.toString(16).padStart(2,'0').toUpperCase()).join(' ')
 }
 function renderServices() {
   const container = $('services')
@@ -386,15 +514,29 @@ function acceptPacket(item, view, kind) {
   const receivedAt = now()
   lastReceived = receivedAt
   const bytes = Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
-  const hex = bytes.map(byte => byte.toString(16).padStart(2,'0').toUpperCase()).join(' ')
-  const result = parsePacket(item.service.uuid, item.uuid, view)
+  const hex = packetHex(bytes)
+  const vendor = item === qringChannel?.receive
+  const result = vendor ? parseQringReply(view,qringProbe ? 'battery' : qringHeart ? 'heart' : null)
+    : parsePacket(item.service.uuid, item.uuid, view)
   const packet = addPacket({receivedAt, direction:'RX', operation:kind, serviceUuid:item.service.uuid, characteristicUuid:item.uuid,
     hex, bytes, byteLength:bytes.length, parseStatus:result.status, summary:result.summary, error:null})
-  for (const reading of result.readings) acceptReading(reading, packet)
+  for (const reading of result.readings) {
+    acceptReading(reading,packet,vendor ? 'qring-r02-experimental' : 'standard-gatt')
+  }
+  if (vendor && qringProbe && result.status !== 'raw') qringProbe.finish(result)
+  if (vendor && qringHeart && result.status === 'ok') {
+    qringHeart.samples++
+    qringStatus = result.summary + ' · 試験中（最大60秒）'
+  }
+  if (vendor && qringHeart && result.status === 'error') {
+    qringStatus = result.summary
+    queueIO(() => stopQringHeart(result.summary + ' · 停止コマンドを送信しました。'))
+  }
 }
-function acceptReading(data, packet) {
+function acceptReading(data, packet, protocol) {
   const reading = {id:identifier(), sessionId:capture?.id ?? null, receivedAt:packet.receivedAt, deviceTimestamp:null,
-    source:packet.source, protocol:'standard-gatt', parserVersion, quality:packet.source === 'demo' ? 'simulated' : 'decoded',
+    source:packet.source, protocol, parserVersion:protocol === 'standard-gatt' ? parserVersion : 'qring-r02/1',
+    quality:packet.source === 'demo' ? 'simulated' : protocol === 'standard-gatt' ? 'decoded' : 'experimental',
     packetId:packet.id, ...data}
   const previous = values.get(reading.metric)
   values.set(reading.metric, reading)
@@ -756,7 +898,10 @@ function deviceCall(fn) { return () => queueIO(fn) }
 function action(id, handler) { $(id).addEventListener('click',handler) }
 action('connect',chooseDevice)
 action('reconnect',reconnect)
-action('disconnect',disconnect)
+action('disconnect',deviceCall(disconnect))
+action('qring-battery',deviceCall(probeQringBattery))
+action('qring-start',deviceCall(startQringHeart))
+action('qring-stop',deviceCall(() => stopQringHeart('停止コマンドを送信しました。')))
 action('demo',startDemo)
 action('measure-heart',deviceCall(() => measure('heartRate')))
 action('measure-oxygen',deviceCall(() => measure('oxygen')))
@@ -793,7 +938,7 @@ document.addEventListener('visibilitychange',() => {
   else if ($('wake').checked) updateWake().catch(reportError)
 })
 setInterval(() => {
-  const monitored = demoMetric ? [demoMetric] : liveSubscription.length ? [liveMetric] : []
+  const monitored = demoMetric ? [demoMetric] : qringHeart ? ['heartRate'] : liveSubscription.length ? [liveMetric] : []
   const last = monitored.length && values.get(monitored[0])?.receivedAt
   const gap = !!last && Date.now() - Date.parse(last) > 5000
   if (gap !== lastGap) {

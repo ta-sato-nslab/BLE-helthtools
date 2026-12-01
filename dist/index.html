@@ -34,6 +34,12 @@
       </details>
     </section>
     <div class="metrics" id="metrics"></div>
+    <section class="panel" id="qring-controls" hidden>
+      <div class="section-head">
+        <div><h2>QRing互換テスト</h2><p id="qring-status" aria-live="polite">電池応答で通信形式を確認します。</p></div>
+        <div class="actions"><button id="qring-battery">電池残量を確認</button><button id="qring-start">心拍測定を試す</button><button id="qring-stop">心拍測定を停止</button></div>
+      </div>
+    </section>
     <section class="panel graph">
       <div class="section-head"><div><h2>測定トレンド</h2><p id="chart-context">直近60秒の受信値</p></div><div class="segmented" aria-label="グラフの項目"><button id="chart-heart" aria-pressed="true">心拍</button><button id="chart-oxygen" aria-pressed="false">SpO₂</button></div></div>
       <div class="plot"><canvas id="chart" role="img" aria-label="測定値の推移"></canvas><div class="plot-empty" id="plot-empty">測定値を待機中</div></div>
