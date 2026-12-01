@@ -615,3 +615,22 @@ td code,.uuid {
 #docs .panel > p + p { margin-top: 0.65rem; }
 #docs code { overflow-wrap: anywhere; }
 #docs a { color: var(--green); }
+
+
+.oura-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.oura-key-settings input { max-width: 100%; }
+#oura-status[data-error="true"] { color: #ffb0a3; }
+#oura-copy-text {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  padding: 0.6rem;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font: inherit;
+}
+#oura code { overflow-wrap: anywhere; }
+#oura a { color: var(--green); }
+.oura-events { margin-bottom: 0; }
+.oura-events:empty, #oura-temperature-values:empty { display: none; }

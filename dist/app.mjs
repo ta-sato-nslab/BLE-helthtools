@@ -1,3 +1,4 @@
+import { mountOuraLab } from './oura-lab.mjs'
 import { parsePacket, uuid } from './protocol.mjs'
 import { SessionStore } from './storage.mjs'
 import { QRING_SERVICE, QRING_WRITE, QRING_NOTIFY, parseQringReply, qringRequest, recordHeartNotification } from './qring.mjs'
@@ -11,6 +12,7 @@ const names = new Map([...standard.map((id, index) => [id, ['Heart Rate', 'Batte
 const metricLabels = {heartRate:'心拍数', oxygen:'血中酸素 SpO₂', rrInterval:'RR間隔', battery:'バッテリー', manufacturer:'メーカー', model:'型番', firmware:'FW', batteryStatus:'充電状態', pulseRate:'脈拍', energyExpended:'消費エネルギー', temperature:'温度'}
 const tabs = {
   live: ['ライブモニター','ウェアラブルの測定値と受信パケットをリアルタイムで確認。'],
+  oura: ['Oura Ring検証','Gen3の直接接続、認証、リアルタイム心拍と温度履歴を確認。'],
   suite: ['一括検証','心拍・SpO₂の一括試験と、体表温・加速度の取得可否を確認。'],
   gatt: ['GATT Explorer','許可されたサービスを探索し、読み取りと通知を確認。'],
   docs: ['Y27 技術資料','実機で確認した機能、BLEプロトコル、記録形式。'],
@@ -1385,3 +1387,5 @@ diagnose()
 configureStatus()
 renderQringResults()
 renderSuite()
+
+mountOuraLab()
