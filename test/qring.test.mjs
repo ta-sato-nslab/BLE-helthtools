@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseQringReply, qringRequest } from '../dist/qring.mjs'
+import { parseQringReply, qringRequest, recordHeartNotification } from '../dist/qring.mjs'
 
 function frame(...payload) {
   const bytes = new Uint8Array(16)
@@ -13,6 +13,7 @@ test('QRing only builds the supported battery and heart rate commands', () => {
   for (const [command, prefix, checksum] of [
     ['battery', [0x03,0,0], 0x03],
     ['heartStart', [0x69,1,1], 0x6b],
+    ['heartContinue', [0x69,1,3], 0x6d],
     ['heartStop', [0x6a,1,0], 0x6b]
   ]) {
     const bytes = qringRequest(command)
@@ -41,4 +42,17 @@ test('QRing distinguishes heart samples, warmup, device errors, and unrelated pa
   assert.equal(parseQringReply(frame(0x69,1,3,0),'heart').status,'error')
   assert.equal(parseQringReply(frame(0x69,3,0,98),'heart').status,'raw')
   assert.equal(parseQringReply(frame(0x6a,1,0,0),'heart').status,'raw')
+})
+
+test('comparison summarizes notifications independently of valid BPM samples', () => {
+  const result = {samples:0,samplesAfter30s:0}
+  recordHeartNotification(result,'pending',280)
+  recordHeartNotification(result,'ok',25_800)
+  recordHeartNotification(result,'ok',30_000)
+  recordHeartNotification(result,'pending',30_400)
+  recordHeartNotification(result,'raw',45_000)
+  assert.deepEqual(result, {
+    firstNotificationMs:280,lastNotificationMs:30_400,
+    firstSampleMs:25_800,lastSampleMs:30_000,samples:2,samplesAfter30s:1
+  })
 })

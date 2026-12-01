@@ -7,6 +7,7 @@ export const QRING_NOTIFY = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'
 const commands = {
   battery: [0x03],
   heartStart: [0x69, 0x01, 0x01],
+  heartContinue: [0x69, 0x01, 0x03],
   heartStop: [0x6a, 0x01]
 }
 
@@ -42,4 +43,16 @@ export function parseQringReply(view, mode) {
   if (bytes[2] !== 0) return result('error', 'QRing 測定エラー ' + bytes[2])
   if (bytes[3] === 0) return result('pending', 'QRing 心拍測定中')
   return result('ok', 'QRing 心拍 ' + bytes[3] + ' bpm', [{metric:'heartRate', value:bytes[3], unit:'bpm'}])
+}
+
+export function recordHeartNotification(result, status, elapsedMs) {
+  if (status !== 'ok' && status !== 'pending') return
+  result.firstNotificationMs ??= elapsedMs
+  result.lastNotificationMs = elapsedMs
+  if (status === 'ok') {
+    result.firstSampleMs ??= elapsedMs
+    result.lastSampleMs = elapsedMs
+    result.samples++
+    if (elapsedMs >= 30_000) result.samplesAfter30s++
+  }
 }
