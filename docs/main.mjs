@@ -1,4 +1,4 @@
-// BLE Pulse Party — メインアプリ UI・グラフ・記録・ラベル・テーマ制御
+// BLE Pulse Party — メインアプリ UI・個別60秒グラフ・記録・ラベル・テーマ制御
 
 import { SessionStore } from './storage.mjs'
 import { BleHub } from './ble-hub.mjs'
@@ -110,8 +110,12 @@ const liveData = {
   oura: { heartRate: [], ibi: [], temperature: [], latest: {} },
 }
 
+// カード DOM キャッシュ（毎秒のちらつきを防ぎ、個別キャンバスを滑らかに更新）
+let renderedCardKey = ''
+const cardRefs = new Map() // slot -> { card, wearer, zone, icon, value, unit, statsWrap, canvas, rawHex }
+
 // 記録状態
-let recording = null // { session, startedMs, counts: {readings, packets, events}, pending: {readings, packets, events}, flushTimer }
+let recording = null
 let writeQueue = Promise.resolve()
 const recentEvents = []
 
@@ -184,7 +188,7 @@ function handleReading(item) {
     recording.counts.readings++
   }
 
-  renderLiveCards()
+  updateLiveCards()
   renderRecordStats()
 }
 
@@ -239,11 +243,10 @@ function applyTheme(theme) {
     btn.setAttribute('aria-pressed', String(btn.dataset.themeChoice === valid))
   }
   savePrefs(prefs)
-  drawLiveChart()
-  drawRecordChart()
+  drawAllLiveCharts()
 }
 
-// ---- 全ページ共通ラベルバー ----
+// ---- 全ページ共通ラベル＆折りたたみドロワー ----
 function renderLabelBar() {
   const wrap = $('global-label-chips')
   wrap.replaceChildren()
@@ -269,8 +272,8 @@ function renderLabelBar() {
   $('wearer-y27').value = prefs.wearers.y27
   $('wearer-oura').value = prefs.wearers.oura
   $('active-label-summary').textContent = prefs.activeLabels.length
-    ? `選択中: ${prefs.activeLabels.map(l => '#' + l).join(' ')}`
-    : 'ラベル未選択（複数タップで紐付け）'
+    ? prefs.activeLabels.map(l => `#${l}`).join(' ')
+    : 'ラベル未選択'
 }
 
 function syncRecordingLabels() {
@@ -284,32 +287,26 @@ function syncRecordingLabels() {
 
 // ---- トップバッジ & ナビゲーション ----
 function renderTopbar() {
-  const yState = hub.y27.state
-  const oState = hub.oura.state
-  $('badge-y27').dataset.state = yState
-  $('badge-oura').dataset.state = oState
+  $('badge-y27').dataset.state = hub.y27.state
+  $('badge-oura').dataset.state = hub.oura.state
 
   const yBat = hub.y27.battery != null ? ` ${hub.y27.battery}%` : ''
   const oBat = hub.oura.battery?.percent != null ? ` ${hub.oura.battery.percent}%` : ''
-  $('badge-y27-text').textContent = hub.y27.connected
-    ? `${deviceLabelFor('y27')} (Y27${yBat})`
-    : 'Y27 未接続'
-  $('badge-oura-text').textContent = hub.oura.connected
-    ? `${deviceLabelFor('oura')} (Oura${oBat})`
-    : 'Oura 未接続'
+  $('badge-y27-text').textContent = hub.y27.connected ? `${deviceLabelFor('y27')}${yBat}` : 'Y27'
+  $('badge-oura-text').textContent = hub.oura.connected ? `${deviceLabelFor('oura')}${oBat}` : 'Oura'
 
   const recBadge = $('badge-rec')
   recBadge.hidden = !recording
   if (recording) {
-    $('badge-rec-text').textContent = `REC ${fmtElapsed(Date.now() - recording.startedMs)}`
+    $('badge-rec-text').textContent = fmtElapsed(Date.now() - recording.startedMs)
   }
 
   const liveRecBtn = $('live-record-btn')
   if (recording) {
-    liveRecBtn.textContent = '■ 記録停止'
+    liveRecBtn.textContent = '■ 停止'
     liveRecBtn.className = 'danger small'
   } else {
-    liveRecBtn.textContent = '● 記録開始'
+    liveRecBtn.textContent = '● 記録'
     liveRecBtn.className = 'primary small'
   }
 }
@@ -328,188 +325,22 @@ function selectTab(tab) {
   renderAll()
 }
 
-// ---- タブ1: ライブ表示（1画面内 1台 / 2台同時並列） ----
-function buildVitalCard(slot) {
-  const isY27 = slot === 'y27'
-  const data = liveData[slot]
-  const label = deviceLabelFor(slot)
-  const hr = data.latest.heartRate?.value ?? null
-  const zone = heartZone(hr)
-
-  const card = el('article', null, `vital-card ${slot}`)
-
-  // ヘッダー（装着者ラベル + ゾーンバッジ）
-  const head = el('div', null, 'vital-card-head')
-  const badge = el('span', `${isY27 ? '⌚' : '💍'} ${label}`, 'wearer-badge')
-  const zBadge = el('span', `${zone.emoji} ${zone.label}`, 'zone-badge')
-  zBadge.dataset.zone = zone.key
-  head.append(badge, zBadge)
-  card.append(head)
-
-  // メインヒーロー数値（機能モードに応じて切り替え）
-  const hero = el('div', null, 'bpm-hero')
-  if (liveMode === 'heart') {
-    const icon = el('span', '💓', hr ? 'heart-icon beating' : 'heart-icon')
-    if (hr) icon.style.setProperty('--beat-duration', `${Math.max(0.35, 60 / hr).toFixed(2)}s`)
-    const val = el('span', hr != null ? String(hr) : '—', 'bpm-value')
-    const unit = el('span', 'BPM', 'bpm-unit')
-    hero.append(icon, val, unit)
-  } else if (liveMode === 'oxygen') {
-    const oxy = data.latest.oxygen?.value
-    const icon = el('span', '🫧', 'heart-icon')
-    const val = el('span', isY27 ? (oxy != null ? String(oxy) : '—') : (hr != null ? String(hr) : '—'), 'bpm-value')
-    const unit = el('span', isY27 ? '% SpO₂' : 'BPM (参考)', 'bpm-unit')
-    hero.append(icon, val, unit)
-  } else if (liveMode === 'motion') {
-    const act = data.latest.motionActivity?.value
-    const icon = el('span', '⚡', 'heart-icon')
-    const val = el('span', isY27 ? (act != null ? String(act) : '—') : (hr != null ? String(hr) : '—'), 'bpm-value')
-    const unit = el('span', isY27 ? '動き値' : 'BPM (参考)', 'bpm-unit')
-    hero.append(icon, val, unit)
-  } else {
-    const ibi = data.latest.ibi?.value
-    const icon = el('span', isY27 ? '💓' : '💍', 'heart-icon')
-    const val = el('span', isY27 ? (hr != null ? String(hr) : '—') : (ibi != null ? String(ibi) : '—'), 'bpm-value')
-    const unit = el('span', isY27 ? 'BPM' : 'ms IBI', 'bpm-unit')
-    hero.append(icon, val, unit)
+// ---- 機能別に表示対象となるデバイススロットを返す ----
+function slotsForLiveMode() {
+  const connected = hub.connectedSlots
+  if (!connected.length) return []
+  if (liveMode === 'heart') return connected
+  if (liveMode === 'oxygen' || liveMode === 'motion') {
+    return connected.includes('y27') ? ['y27'] : []
   }
-  card.append(hero)
-
-  // サブ指標（3枠）
-  const subs = el('div', null, 'sub-metrics')
-  const bat = isY27 ? hub.y27.battery : hub.oura.battery?.percent
-  const hrWindow = sliceWindow(data.heartRate, Date.now(), WINDOW_MS).map(p => p.v)
-  const hrStats = numericStats(hrWindow)
-
-  const pills = isY27
-    ? [
-        ['1分平均', hrStats.avg != null ? `${hrStats.avg}` : '—'],
-        ['SpO₂', data.latest.oxygen?.value != null ? `${data.latest.oxygen.value}%` : '—'],
-        ['電池', bat != null ? `${bat}%` : '—'],
-      ]
-    : [
-        ['IBI', data.latest.ibi?.value != null ? `${data.latest.ibi.value}ms` : '—'],
-        ['体温', data.latest.temperature?.value != null ? `${data.latest.temperature.value}°C` : '—'],
-        ['電池', bat != null ? `${bat}%` : '—'],
-      ]
-
-  for (const [k, v] of pills) {
-    const pill = el('div', null, 'sub-pill')
-    pill.append(el('span', k), el('strong', v))
-    subs.append(pill)
+  if (liveMode === 'oura') {
+    return connected.includes('oura') ? ['oura'] : []
   }
-  card.append(subs)
-
-  if (liveMode === 'motion' && isY27 && data.lastMotionHex) {
-    const rawLine = el('p', `A1 03 生HEX: ${data.lastMotionHex}`, 'muted')
-    rawLine.style.fontFamily = 'monospace'
-    rawLine.style.fontSize = '0.74rem'
-    card.append(rawLine)
-  }
-
-  return card
+  return connected
 }
 
-function renderLiveCards() {
-  const slots = hub.connectedSlots
-  const empty = $('live-empty')
-  const grid = $('live-cards')
-  const vsBar = $('vs-bar')
-  const controls = $('live-controls')
-
-  if (!slots.length) {
-    empty.hidden = false
-    grid.hidden = true
-    vsBar.hidden = true
-    controls.hidden = true
-    return
-  }
-
-  empty.hidden = true
-  grid.hidden = false
-  grid.classList.toggle('dual', slots.length >= 2)
-  grid.replaceChildren(...slots.map(s => buildVitalCard(s)))
-
-  // 2台同時接続時の VS 比較バー
-  if (slots.length >= 2) {
-    vsBar.hidden = false
-    const yHr = liveData.y27.latest.heartRate?.value ?? null
-    const oHr = liveData.oura.latest.heartRate?.value ?? null
-    $('vs-left').textContent = `${deviceLabelFor('y27')} ${yHr ?? '—'} BPM`
-    $('vs-right').textContent = `${deviceLabelFor('oura')} ${oHr ?? '—'} BPM`
-    if (yHr != null && oHr != null && yHr + oHr > 0) {
-      const pct = Math.max(15, Math.min(85, Math.round((yHr / (yHr + oHr)) * 100)))
-      $('vs-fill').style.width = `${pct}%`
-      const diff = yHr - oHr
-      $('vs-diff').textContent =
-        diff === 0
-          ? '🤝 ぴったり同じ！'
-          : diff > 0
-            ? `🔥 ${deviceLabelFor('y27')} が +${diff} BPM リード！`
-            : `🔥 ${deviceLabelFor('oura')} が +${Math.abs(diff)} BPM リード！`
-    } else {
-      $('vs-fill').style.width = '50%'
-      $('vs-diff').textContent = '2台同時モニタリング中'
-    }
-  } else {
-    vsBar.hidden = true
-  }
-
-  // 機能別コントロールボタン
-  controls.hidden = false
-  renderLiveControls(slots)
-}
-
-function renderLiveControls(slots) {
-  const box = $('live-controls-buttons')
-  box.replaceChildren()
-
-  const addBtn = (text, cls, onClick, disabled = false) => {
-    const b = el('button', text, cls)
-    b.disabled = disabled
-    b.addEventListener('click', () => Promise.resolve(onClick()).catch(e => showToast(e.message, true)))
-    box.append(b)
-  }
-
-  if (slots.includes('y27')) {
-    if (liveMode === 'heart') {
-      const on = hub.y27.activeModes.has('stream')
-      addBtn(on ? 'Y27 心拍を停止' : 'Y27 リアルタイム心拍を開始', on ? 'danger small' : 'primary small', () =>
-        on ? hub.y27.stopStream() : hub.y27.startStream()
-      )
-    } else if (liveMode === 'oxygen') {
-      const on = hub.y27.activeModes.has('oxygen')
-      addBtn(on ? 'Y27 SpO₂を停止' : 'Y27 SpO₂を測定', on ? 'danger small' : 'primary small', () =>
-        on ? hub.y27.stopOxygen() : hub.y27.startOxygen()
-      )
-    } else if (liveMode === 'motion') {
-      const on = hub.y27.activeModes.has('motion')
-      addBtn(on ? 'Y27 加速度を停止' : 'Y27 加速度データを受信', on ? 'danger small' : 'primary small', () =>
-        on ? hub.y27.stopMotion() : hub.y27.startMotion()
-      )
-    }
-  }
-
-  if (slots.includes('oura')) {
-    const on = hub.oura.heartActive
-    addBtn(
-      on ? 'Oura 心拍を停止' : 'Oura リアルタイム心拍を開始',
-      on ? 'danger small' : 'secondary small',
-      () => (on ? hub.oura.stopHeart() : hub.oura.startHeart()),
-      !hub.oura.authenticated
-    )
-    if (liveMode === 'oura') {
-      addBtn('Oura 体温イベント取得', 'ghost small', () => hub.oura.readTemperature(), !hub.oura.authenticated)
-    }
-  }
-
-  if (hub.isDemo) {
-    addBtn('デモを終了', 'ghost small', () => hub.stopDemo())
-  }
-}
-
-// ---- 直近60秒のリアルタイムグラフ描画（1系列 / 2系列重ね合わせ対応） ----
-function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_MS, nowMs = Date.now() } = {}) {
+// ---- 個別60秒グラフ描画（1系列専用でスッキリ見やすく） ----
+function drawSingleChart(canvas, points, { color, unit = 'BPM', windowMs = WINDOW_MS, nowMs = Date.now() } = {}) {
   if (!canvas) return
   const rect = canvas.getBoundingClientRect()
   if (!rect.width || !rect.height) return
@@ -521,7 +352,7 @@ function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_
 
   const w = rect.width
   const h = rect.height
-  const pad = { top: 16, right: 14, bottom: 26, left: 42 }
+  const pad = { top: 10, right: 10, bottom: 20, left: 36 }
   const pw = w - pad.left - pad.right
   const ph = h - pad.top - pad.bottom
 
@@ -530,27 +361,27 @@ function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_
   const gridColor = cssVar('--chart-grid') || 'rgba(0,0,0,0.1)'
   const textColor = cssVar('--chart-text') || '#666'
 
-  const allVals = seriesList.flatMap(s => s.points.map(p => p.v))
-  let minY = allVals.length ? Math.min(...allVals) : 50
-  let maxY = allVals.length ? Math.max(...allVals) : 130
+  const vals = points.map(p => p.v)
+  let minY = vals.length ? Math.min(...vals) : 50
+  let maxY = vals.length ? Math.max(...vals) : 130
   if (minY === maxY) {
-    minY -= 10
-    maxY += 10
+    minY -= 8
+    maxY += 8
   } else {
-    const margin = Math.max(4, (maxY - minY) * 0.16)
+    const margin = Math.max(3, (maxY - minY) * 0.16)
     minY = Math.floor(minY - margin)
     maxY = Math.ceil(maxY + margin)
   }
 
-  // 横グリッドと Y 軸ラベル
+  // 横グリッド＋Y軸ラベル
   ctx.strokeStyle = gridColor
   ctx.lineWidth = 1
   ctx.fillStyle = textColor
-  ctx.font = '600 11px system-ui, sans-serif'
+  ctx.font = '600 10px system-ui, sans-serif'
   ctx.textAlign = 'right'
   ctx.textBaseline = 'middle'
 
-  const yTicks = 4
+  const yTicks = 3
   for (let i = 0; i <= yTicks; i++) {
     const ratio = i / yTicks
     const y = pad.top + ph * ratio
@@ -559,10 +390,10 @@ function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_
     ctx.moveTo(pad.left, y)
     ctx.lineTo(w - pad.right, y)
     ctx.stroke()
-    ctx.fillText(String(val), pad.left - 6, y)
+    ctx.fillText(String(val), pad.left - 5, y)
   }
 
-  // 時間軸ラベル（-60s / -30s / NOW）
+  // 時間軸ラベル
   ctx.textAlign = 'center'
   ctx.textBaseline = 'top'
   const xLabels = [
@@ -571,15 +402,14 @@ function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_
     [1, 'NOW'],
   ]
   for (const [r, label] of xLabels) {
-    const x = pad.left + pw * r
-    ctx.fillText(label, x, h - 18)
+    ctx.fillText(label, pad.left + pw * r, h - 14)
   }
 
-  if (!allVals.length) {
+  if (!points.length) {
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.font = '700 13px system-ui, sans-serif'
-    ctx.fillText('測定データを待機中...', pad.left + pw / 2, pad.top + ph / 2)
+    ctx.font = '700 12px system-ui, sans-serif'
+    ctx.fillText(`直近60秒の${unit}データを待機中...`, pad.left + pw / 2, pad.top + ph / 2)
     return
   }
 
@@ -587,98 +417,281 @@ function drawRollingChart(canvas, seriesList, { unit = 'BPM', windowMs = WINDOW_
   const toX = t => pad.left + Math.max(0, Math.min(1, (t - startT) / windowMs)) * pw
   const toY = v => pad.top + (1 - (v - minY) / (maxY - minY)) * ph
 
-  // 各系列の描画
-  for (const s of seriesList) {
-    if (!s.points.length) continue
-    ctx.save()
-    ctx.strokeStyle = s.color
-    ctx.lineWidth = 3
-    ctx.lineJoin = 'round'
-    ctx.lineCap = 'round'
-    ctx.beginPath()
-    s.points.forEach((pt, idx) => {
-      const x = toX(pt.t)
-      const y = toY(pt.v)
-      if (idx === 0) ctx.moveTo(x, y)
-      else ctx.lineTo(x, y)
-    })
-    ctx.stroke()
+  // 薄い塗りつぶしグラデーション
+  ctx.save()
+  const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph)
+  grad.addColorStop(0, color + '33')
+  grad.addColorStop(1, color + '03')
+  ctx.fillStyle = grad
+  ctx.beginPath()
+  points.forEach((pt, idx) => {
+    const x = toX(pt.t)
+    const y = toY(pt.v)
+    if (idx === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
+  })
+  ctx.lineTo(toX(points[points.length - 1].t), pad.top + ph)
+  ctx.lineTo(toX(points[0].t), pad.top + ph)
+  ctx.closePath()
+  ctx.fill()
 
-    // 最新ポイントに光るドット
-    const last = s.points[s.points.length - 1]
-    ctx.fillStyle = s.color
-    ctx.beginPath()
-    ctx.arc(toX(last.t), toY(last.v), 4.5, 0, Math.PI * 2)
-    ctx.fill()
-    ctx.restore()
+  // 折れ線
+  ctx.strokeStyle = color
+  ctx.lineWidth = 2.8
+  ctx.lineJoin = 'round'
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  points.forEach((pt, idx) => {
+    const x = toX(pt.t)
+    const y = toY(pt.v)
+    if (idx === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
+  })
+  ctx.stroke()
+
+  // 最新ドット
+  const last = points[points.length - 1]
+  ctx.fillStyle = color
+  ctx.beginPath()
+  ctx.arc(toX(last.t), toY(last.v), 4, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+}
+
+// ---- タブ1: ライブカード構築＆更新（数値＋個別60秒グラフ） ----
+function createVitalCardDOM(slot) {
+  const card = el('article', null, `vital-card ${slot}`)
+
+  const top = el('div', null, 'vital-top')
+  const idGroup = el('div', null, 'vital-id-group')
+  const wearer = el('span', '', 'wearer-badge')
+  const zone = el('span', '', 'zone-badge')
+  idGroup.append(wearer, zone)
+  top.append(idGroup)
+  card.append(top)
+
+  const mainRow = el('div', null, 'vital-main-row')
+  const hero = el('div', null, 'bpm-hero')
+  const icon = el('span', '💓', 'heart-icon')
+  const value = el('span', '—', 'bpm-value')
+  const unit = el('span', 'BPM', 'bpm-unit')
+  hero.append(icon, value, unit)
+
+  const statsWrap = el('div', null, 'mini-stats')
+  mainRow.append(hero, statsWrap)
+  card.append(mainRow)
+
+  const chartWrap = el('div', null, 'card-chart-wrap')
+  const canvas = document.createElement('canvas')
+  chartWrap.append(canvas)
+  card.append(chartWrap)
+
+  const rawHex = el('p', '', 'raw-hex-line')
+  rawHex.hidden = true
+  card.append(rawHex)
+
+  return { card, wearer, zone, icon, value, unit, statsWrap, canvas, rawHex }
+}
+
+function ensureLiveCardStructure() {
+  const connected = hub.connectedSlots
+  const empty = $('live-empty')
+  const stack = $('live-cards')
+  const controls = $('live-controls')
+
+  if (!connected.length) {
+    empty.hidden = false
+    stack.hidden = true
+    controls.hidden = true
+    renderedCardKey = ''
+    cardRefs.clear()
+    return []
+  }
+
+  empty.hidden = true
+  controls.hidden = false
+  renderLiveControls(connected)
+
+  const targetSlots = slotsForLiveMode()
+  const key = `${liveMode}:${targetSlots.join(',')}`
+
+  if (!targetSlots.length) {
+    stack.hidden = false
+    stack.classList.remove('dual')
+    if (renderedCardKey !== key) {
+      renderedCardKey = key
+      cardRefs.clear()
+      const msg = liveMode === 'oura'
+        ? 'このタブは Oura Gen3 向けです。設定タブから Oura Gen3 を接続してください。'
+        : 'このタブは Y27 / QRing 向けです。設定タブから Y27 を接続してください。'
+      const box = el('section', null, 'panel empty-hero')
+      box.append(el('div', liveMode === 'oura' ? '💍' : '⌚', 'emoji'), el('p', msg, 'muted'))
+      stack.replaceChildren(box)
+    }
+    return []
+  }
+
+  stack.hidden = false
+  stack.classList.toggle('dual', targetSlots.length >= 2)
+
+  if (renderedCardKey !== key) {
+    renderedCardKey = key
+    cardRefs.clear()
+    const nodes = []
+    for (const slot of targetSlots) {
+      const ref = createVitalCardDOM(slot)
+      cardRefs.set(slot, ref)
+      nodes.push(ref.card)
+    }
+    stack.replaceChildren(...nodes)
+  }
+
+  return targetSlots
+}
+
+function updateLiveCards() {
+  if (currentTab !== 'live') return
+  const targetSlots = ensureLiveCardStructure()
+  const nowMs = Date.now()
+
+  for (const slot of targetSlots) {
+    const ref = cardRefs.get(slot)
+    if (!ref) continue
+    const isY27 = slot === 'y27'
+    const data = liveData[slot]
+    const label = deviceLabelFor(slot)
+    const bat = isY27 ? hub.y27.battery : hub.oura.battery?.percent
+
+    ref.wearer.textContent = `${isY27 ? '⌚' : '💍'} ${label}`
+
+    let series = []
+    let unitText = 'BPM'
+    let mainVal = null
+
+    if (liveMode === 'heart') {
+      mainVal = data.latest.heartRate?.value ?? null
+      const zone = heartZone(mainVal)
+      ref.zone.hidden = false
+      ref.zone.textContent = `${zone.emoji} ${zone.label}`
+      ref.zone.dataset.zone = zone.key
+      ref.icon.textContent = '💓'
+      ref.icon.className = mainVal ? 'heart-icon beating' : 'heart-icon'
+      if (mainVal) ref.icon.style.setProperty('--beat-duration', `${Math.max(0.35, 60 / mainVal).toFixed(2)}s`)
+      unitText = 'BPM'
+      series = sliceWindow(data.heartRate, nowMs, WINDOW_MS)
+      const st = numericStats(series.map(p => p.v))
+      renderMiniStats(ref.statsWrap, [
+        ['平均', st.avg ?? '—'],
+        ['最小/最大', st.count ? `${st.min}/${st.max}` : '—'],
+        ['電池', bat != null ? `${bat}%` : '—'],
+      ])
+      ref.rawHex.hidden = true
+    } else if (liveMode === 'oxygen') {
+      mainVal = data.latest.oxygen?.value ?? null
+      ref.zone.hidden = true
+      ref.icon.textContent = '🫧'
+      ref.icon.className = 'heart-icon'
+      unitText = '% SpO₂'
+      series = sliceWindow(data.oxygen, nowMs, WINDOW_MS)
+      const st = numericStats(series.map(p => p.v))
+      renderMiniStats(ref.statsWrap, [
+        ['平均', st.avg != null ? `${st.avg}%` : '—'],
+        ['電池', bat != null ? `${bat}%` : '—'],
+      ])
+      ref.rawHex.hidden = true
+    } else if (liveMode === 'motion') {
+      mainVal = data.latest.motionActivity?.value ?? null
+      ref.zone.hidden = true
+      ref.icon.textContent = '⚡'
+      ref.icon.className = 'heart-icon'
+      unitText = '動き値'
+      series = sliceWindow(data.motionActivity, nowMs, WINDOW_MS)
+      const st = numericStats(series.map(p => p.v))
+      renderMiniStats(ref.statsWrap, [
+        ['最大', st.max ?? '—'],
+        ['電池', bat != null ? `${bat}%` : '—'],
+      ])
+      ref.rawHex.hidden = !data.lastMotionHex
+      ref.rawHex.textContent = data.lastMotionHex ? `A1 03 生HEX: ${data.lastMotionHex}` : ''
+    } else {
+      mainVal = data.latest.ibi?.value ?? null
+      ref.zone.hidden = true
+      ref.icon.textContent = '💍'
+      ref.icon.className = 'heart-icon'
+      unitText = 'ms IBI'
+      series = sliceWindow(data.ibi, nowMs, WINDOW_MS)
+      const temp = data.latest.temperature?.value
+      renderMiniStats(ref.statsWrap, [
+        ['心拍', data.latest.heartRate?.value != null ? `${data.latest.heartRate.value}` : '—'],
+        ['体温', temp != null ? `${temp}°C` : '—'],
+        ['電池', bat != null ? `${bat}%` : '—'],
+      ])
+      ref.rawHex.hidden = true
+    }
+
+    ref.value.textContent = mainVal != null ? String(mainVal) : '—'
+    ref.unit.textContent = unitText
+
+    const color = isY27 ? (cssVar('--y27-color') || '#ff4f7b') : (cssVar('--oura-color') || '#00b4d8')
+    drawSingleChart(ref.canvas, series, { color, unit: unitText, nowMs })
   }
 }
 
-function drawLiveChart() {
-  const nowMs = Date.now()
-  const yColor = cssVar('--y27-color') || '#ff4f7b'
-  const oColor = cssVar('--oura-color') || '#00b4d8'
-  const titles = {
-    heart: ['直近60秒のリアルタイム推移（心拍 BPM）', 'BPM'],
-    oxygen: ['直近60秒のリアルタイム推移（SpO₂ %）', '%'],
-    motion: ['直近60秒のリアルタイム推移（加速度 動き値）', 'raw'],
-    oura: ['直近60秒のリアルタイム推移（Oura IBI ms）', 'ms'],
-  }
-  const [title, unit] = titles[liveMode]
-  $('live-chart-title').textContent = title
-
-  const seriesList = []
-  if (liveMode === 'heart') {
-    if (hub.y27.connected || liveData.y27.heartRate.length) {
-      seriesList.push({ label: `${deviceLabelFor('y27')} (Y27)`, color: yColor, points: sliceWindow(liveData.y27.heartRate, nowMs, WINDOW_MS) })
-    }
-    if (hub.oura.connected || liveData.oura.heartRate.length) {
-      seriesList.push({ label: `${deviceLabelFor('oura')} (Oura)`, color: oColor, points: sliceWindow(liveData.oura.heartRate, nowMs, WINDOW_MS) })
-    }
-  } else if (liveMode === 'oxygen') {
-    seriesList.push({ label: `${deviceLabelFor('y27')} SpO₂`, color: yColor, points: sliceWindow(liveData.y27.oxygen, nowMs, WINDOW_MS) })
-  } else if (liveMode === 'motion') {
-    seriesList.push({ label: `${deviceLabelFor('y27')} 動き`, color: yColor, points: sliceWindow(liveData.y27.motionActivity, nowMs, WINDOW_MS) })
-  } else {
-    seriesList.push({ label: `${deviceLabelFor('oura')} IBI`, color: oColor, points: sliceWindow(liveData.oura.ibi, nowMs, WINDOW_MS) })
-  }
-
-  // 凡例
-  const legend = $('live-chart-legend')
-  legend.replaceChildren(
-    ...seriesList.map(s => {
-      const item = el('span', null, 'legend-item')
-      const dot = el('span', null, 'legend-dot')
-      dot.style.background = s.color
-      item.append(dot, document.createTextNode(s.label))
-      return item
+function renderMiniStats(container, items) {
+  container.replaceChildren(
+    ...items.map(([k, v]) => {
+      const box = el('div', null, 'mini-stat')
+      box.append(el('span', k), el('strong', String(v)))
+      return box
     })
   )
-
-  drawRollingChart($('live-chart'), seriesList, { unit, nowMs })
-
-  // 直近60秒の統計ストリップ
-  const statsWrap = $('live-stats')
-  statsWrap.replaceChildren()
-  for (const s of seriesList) {
-    const st = numericStats(s.points.map(p => p.v))
-    const box = el('div', null, 'stat-box')
-    box.append(
-      el('span', `${s.label} (直近60秒)`),
-      el('strong', st.count ? `平均 ${st.avg} / 最小 ${st.min} / 最大 ${st.max} ${unit}` : '待機中')
-    )
-    statsWrap.append(box)
-  }
 }
 
-function drawRecordChart() {
-  if (currentTab !== 'record') return
-  const nowMs = Date.now()
-  const seriesList = [
-    { label: deviceLabelFor('y27'), color: cssVar('--y27-color') || '#ff4f7b', points: sliceWindow(liveData.y27.heartRate, nowMs, WINDOW_MS) },
-    { label: deviceLabelFor('oura'), color: cssVar('--oura-color') || '#00b4d8', points: sliceWindow(liveData.oura.heartRate, nowMs, WINDOW_MS) },
-  ].filter(s => s.points.length)
-  drawRollingChart($('rec-chart'), seriesList, { unit: 'BPM', nowMs })
+function drawAllLiveCharts() {
+  if (currentTab === 'live') updateLiveCards()
+}
+
+function renderLiveControls(slots) {
+  const box = $('live-controls-buttons')
+  box.replaceChildren()
+
+  const addBtn = (text, cls, onClick, disabled = false) => {
+    const b = el('button', text, cls)
+    b.type = 'button'
+    b.disabled = disabled
+    b.addEventListener('click', () => Promise.resolve(onClick()).catch(e => showToast(e.message, true)))
+    box.append(b)
+  }
+
+  if (slots.includes('y27')) {
+    const hrOn = hub.y27.activeModes.has('stream')
+    addBtn(hrOn ? 'Y27 心拍停止' : 'Y27 心拍開始', hrOn ? 'danger small' : 'primary small', () =>
+      hrOn ? hub.y27.stopStream() : hub.y27.startStream()
+    )
+    const oxyOn = hub.y27.activeModes.has('oxygen')
+    addBtn(oxyOn ? 'SpO₂停止' : 'SpO₂測定', oxyOn ? 'danger small' : 'small', () =>
+      oxyOn ? hub.y27.stopOxygen() : hub.y27.startOxygen()
+    )
+    const motOn = hub.y27.activeModes.has('motion')
+    addBtn(motOn ? '加速度停止' : '加速度開始', motOn ? 'danger small' : 'small', () =>
+      motOn ? hub.y27.stopMotion() : hub.y27.startMotion()
+    )
+  }
+
+  if (slots.includes('oura')) {
+    const on = hub.oura.heartActive
+    addBtn(
+      on ? 'Oura 心拍停止' : 'Oura 心拍開始',
+      on ? 'danger small' : 'secondary small',
+      () => (on ? hub.oura.stopHeart() : hub.oura.startHeart()),
+      !hub.oura.authenticated
+    )
+    addBtn('Oura 体温取得', 'ghost small', () => hub.oura.readTemperature(), !hub.oura.authenticated)
+  }
+
+  if (hub.isDemo) {
+    addBtn('デモ終了', 'ghost small', () => hub.stopDemo())
+  }
 }
 
 // ---- タブ2: 全データリアルタイム記録 ----
@@ -815,7 +828,7 @@ function renderRecordStats() {
 
 function renderEventFeed() {
   const list = $('rec-event-feed')
-  list.replaceChildren(...recentEvents.slice(0, 12).map(ev => el('li', `${ev.time}  ${ev.text}`)))
+  list.replaceChildren(...recentEvents.slice(0, 15).map(ev => el('li', `${ev.time}  ${ev.text}`)))
 }
 
 // ---- タブ3: 過去ログ ----
@@ -918,32 +931,43 @@ async function openSessionDialog(sessionId) {
     const hr = d.heartRate
     box.append(
       el('span', `${d.deviceLabel} (${d.slot.toUpperCase()})`),
-      el('strong', hr.count ? `心拍 平均 ${hr.avg} (最小${hr.min}/最大${hr.max})` : `記録 ${d.totalReadings}件`)
+      el('strong', hr.count ? `心拍 平均 ${hr.avg} (${hr.min}〜${hr.max})` : `記録 ${d.totalReadings}件`)
     )
     sumWrap.append(box)
   }
 
+  // デバイスごとの個別グラフを作成
+  const chartsWrap = $('dlg-charts')
+  chartsWrap.replaceChildren()
+  const chartJobs = []
+
+  for (const slot of ['y27', 'oura']) {
+    const pts = readings
+      .filter(r => (slot === 'y27' ? (r.deviceSlot === 'y27' || !r.deviceSlot) : r.deviceSlot === 'oura') && r.metric === 'heartRate')
+      .map(r => ({ t: Date.parse(r.receivedAt), v: r.value }))
+      .filter(p => Number.isFinite(p.t))
+    if (!pts.length) continue
+
+    const block = el('div', null, 'dlg-chart-block')
+    const label = session.deviceLabels?.[slot] || slot.toUpperCase()
+    block.append(el('h4', `${slot === 'y27' ? '⌚' : '💍'} ${label}（心拍 BPM）`))
+    const wrap = el('div', null, 'chart-wrap')
+    wrap.style.height = '145px'
+    const canvas = document.createElement('canvas')
+    wrap.append(canvas)
+    block.append(wrap)
+    chartsWrap.append(block)
+    chartJobs.push({ slot, canvas, pts })
+  }
+
   $('session-dialog').showModal()
 
-  // セッション全体の心拍グラフを描画
-  const yPts = readings
-    .filter(r => (r.deviceSlot === 'y27' || !r.deviceSlot) && r.metric === 'heartRate')
-    .map(r => ({ t: Date.parse(r.receivedAt), v: r.value }))
-  const oPts = readings
-    .filter(r => r.deviceSlot === 'oura' && r.metric === 'heartRate')
-    .map(r => ({ t: Date.parse(r.receivedAt), v: r.value }))
-  const allT = [...yPts, ...oPts].map(p => p.t).filter(Number.isFinite)
-  const endT = allT.length ? Math.max(...allT) : Date.now()
-  const span = allT.length > 1 ? Math.max(10_000, endT - Math.min(...allT)) : 60_000
-
-  drawRollingChart(
-    $('dlg-chart'),
-    [
-      { label: session.deviceLabels?.y27 || 'Y27', color: cssVar('--y27-color') || '#ff4f7b', points: yPts },
-      { label: session.deviceLabels?.oura || 'Oura', color: cssVar('--oura-color') || '#00b4d8', points: oPts },
-    ].filter(s => s.points.length),
-    { unit: 'BPM', windowMs: span, nowMs: endT }
-  )
+  for (const job of chartJobs) {
+    const endT = Math.max(...job.pts.map(p => p.t))
+    const span = job.pts.length > 1 ? Math.max(10_000, endT - Math.min(...job.pts.map(p => p.t))) : 60_000
+    const color = job.slot === 'y27' ? (cssVar('--y27-color') || '#ff4f7b') : (cssVar('--oura-color') || '#00b4d8')
+    drawSingleChart(job.canvas, job.pts, { color, unit: 'BPM', windowMs: span, nowMs: endT })
+  }
 }
 
 function renderDialogLabels() {
@@ -996,16 +1020,13 @@ function renderSettings() {
 function renderAll() {
   renderTopbar()
   renderLabelBar()
-  renderLiveCards()
-  drawLiveChart()
+  updateLiveCards()
   renderRecordStats()
-  drawRecordChart()
   renderSettings()
 }
 
 // ---- イベント配線 ----
 function bindEvents() {
-  // ナビゲーション
   for (const btn of document.querySelectorAll('[data-nav]')) {
     btn.addEventListener('click', () => {
       location.hash = btn.dataset.nav
@@ -1014,7 +1035,6 @@ function bindEvents() {
   }
   window.addEventListener('hashchange', () => selectTab(location.hash.slice(1)))
 
-  // クイックテーマ切替
   $('quick-theme').addEventListener('click', () => {
     const idx = (THEMES.indexOf(prefs.theme) + 1) % THEMES.length
     applyTheme(THEMES[idx])
@@ -1023,7 +1043,6 @@ function bindEvents() {
     btn.addEventListener('click', () => applyTheme(btn.dataset.themeChoice))
   }
 
-  // 共通ラベル追加
   $('label-add-form').addEventListener('submit', e => {
     e.preventDefault()
     const input = $('label-new-input')
@@ -1038,43 +1057,41 @@ function bindEvents() {
     renderRecordStats()
   })
 
-  // 装着者ラベル
   $('wearer-y27').addEventListener('input', e => {
     prefs.wearers.y27 = e.target.value.trim() || 'Player 1'
     savePrefs(prefs)
     syncRecordingLabels()
     renderTopbar()
-    renderLiveCards()
-    drawLiveChart()
+    updateLiveCards()
   })
   $('wearer-oura').addEventListener('input', e => {
     prefs.wearers.oura = e.target.value.trim() || 'Player 2'
     savePrefs(prefs)
     syncRecordingLabels()
     renderTopbar()
-    renderLiveCards()
-    drawLiveChart()
+    updateLiveCards()
   })
 
-  // ライブ機能切替ピル
-  for (const pill of document.querySelectorAll('[data-live-mode]')) {
-    pill.addEventListener('click', () => {
-      liveMode = pill.dataset.liveMode
-      for (const p of document.querySelectorAll('[data-live-mode]')) {
-        p.setAttribute('aria-pressed', String(p.dataset.liveMode === liveMode))
+  // 機能別上部タブ切替
+  for (const tab of document.querySelectorAll('[data-live-mode]')) {
+    tab.addEventListener('click', () => {
+      liveMode = tab.dataset.liveMode
+      for (const t of document.querySelectorAll('[data-live-mode]')) {
+        t.setAttribute('aria-selected', String(t.dataset.liveMode === liveMode))
       }
-      renderLiveCards()
-      drawLiveChart()
+      updateLiveCards()
     })
   }
 
-  // ライブ画面クイック接続 / デモ / 記録
+  // クイック接続 / デモ / 記録（ドロワー開閉を妨げないよう stopPropagation）
   $('quick-connect-y27').addEventListener('click', () => hub.y27.connect().catch(e => showToast(e.message, true)))
   $('quick-connect-oura').addEventListener('click', () => hub.oura.connect().catch(e => showToast(e.message, true)))
   $('quick-demo-dual').addEventListener('click', () => hub.startDemo('dual'))
-  $('live-record-btn').addEventListener('click', () => {
+  $('live-record-btn').addEventListener('click', e => {
+    e.preventDefault()
+    e.stopPropagation()
     const task = recording ? stopRecording({ stopStreams: false }) : startRecording({ autoStartStreams: true })
-    task.catch(e => showToast(e.message, true))
+    task.catch(err => showToast(err.message, true))
   })
 
   // 全データ記録タブ
@@ -1145,7 +1162,7 @@ function bindEvents() {
     await refreshLogs()
   })
 
-  // 設定タブ（接続・認証・デモ）
+  // 設定タブ
   $('set-y27-connect').addEventListener('click', () => hub.y27.connect().catch(e => showToast(e.message, true)))
   $('set-y27-reconnect').addEventListener('click', () => hub.y27.reconnect().catch(e => showToast(e.message, true)))
   $('set-y27-disconnect').addEventListener('click', () => hub.y27.disconnect().catch(e => showToast(e.message, true)))
@@ -1199,10 +1216,7 @@ function bindEvents() {
   $('set-demo-y27').addEventListener('click', () => { hub.startDemo('y27'); selectTab('live') })
   $('set-demo-stop').addEventListener('click', () => hub.stopDemo())
 
-  window.addEventListener('resize', () => {
-    drawLiveChart()
-    drawRecordChart()
-  })
+  window.addEventListener('resize', () => drawAllLiveCharts())
 }
 
 // ---- 初期化 ----
@@ -1219,14 +1233,10 @@ async function init() {
 
   selectTab(location.hash.slice(1) || 'live')
 
-  // 1秒ごとに直近60秒グラフとタイマーを滑らかに更新
   setInterval(() => {
     renderTopbar()
-    if (currentTab === 'live') drawLiveChart()
-    if (currentTab === 'record') {
-      renderRecordStats()
-      drawRecordChart()
-    }
+    if (currentTab === 'live') updateLiveCards()
+    if (currentTab === 'record') renderRecordStats()
   }, 1000)
 }
 

@@ -11,70 +11,86 @@
 </head>
 <body>
 <div class="app-shell">
-  <!-- トップヘッダー -->
+  <!-- スリムトップヘッダー -->
   <header class="topbar">
     <div class="brand">
       <div class="brand-icon" aria-hidden="true">💓</div>
-      <div>
-        <h1>BLE Pulse Party</h1>
-        <small>Y27 / Oura Gen3 リアルタイム計測</small>
-      </div>
+      <h1>BLE Pulse Party</h1>
     </div>
     <div class="top-badges">
-      <span class="pill-badge" id="badge-y27" data-state="idle"><span class="dot"></span><span id="badge-y27-text">Y27 未接続</span></span>
-      <span class="pill-badge" id="badge-oura" data-state="idle"><span class="dot"></span><span id="badge-oura-text">Oura 未接続</span></span>
-      <span class="pill-badge rec" id="badge-rec" hidden><span class="dot"></span><span id="badge-rec-text">REC 00:00</span></span>
-      <button class="small ghost" id="quick-theme" title="カラーテーマを切り替え">🎨 テーマ</button>
+      <span class="pill-badge" id="badge-y27" data-state="idle"><span class="dot"></span><span id="badge-y27-text">Y27</span></span>
+      <span class="pill-badge" id="badge-oura" data-state="idle"><span class="dot"></span><span id="badge-oura-text">Oura</span></span>
+      <span class="pill-badge rec" id="badge-rec" hidden><span class="dot"></span><span id="badge-rec-text">00:00</span></span>
+      <button class="small ghost icon-only" id="quick-theme" title="カラーテーマを切り替え" aria-label="カラーテーマを切り替え">🎨</button>
     </div>
   </header>
 
-  <!-- 全ページ共通ラベルバー -->
-  <section class="label-bar" aria-label="共通ラベル設定">
-    <div class="label-bar-row">
-      <span class="label-bar-title">🏷️ 記録ラベル</span>
-      <div class="chip-list" id="global-label-chips"></div>
-      <form class="label-add-form" id="label-add-form">
-        <input id="label-new-input" type="text" maxlength="24" placeholder="ラベル追加..." aria-label="新しいラベル名">
-        <button type="submit" class="small">＋</button>
-      </form>
+  <!-- 全ページ共通：上部にまとめて畳めるコントロール＆ラベルドロワー -->
+  <details class="control-drawer" id="control-drawer">
+    <summary class="drawer-summary">
+      <div class="drawer-summary-left">
+        <span class="drawer-title">🎛️ 操作・ラベル</span>
+        <span class="drawer-meta" id="active-label-summary">ラベル未選択</span>
+      </div>
+      <div class="drawer-summary-right">
+        <button type="button" id="live-record-btn" class="primary small">● 記録</button>
+        <span class="drawer-chevron" aria-hidden="true">▾</span>
+      </div>
+    </summary>
+
+    <div class="drawer-body">
+      <!-- 共通ラベル -->
+      <div class="drawer-section">
+        <span class="label-bar-title">🏷️ 記録ラベル（複数選択可）</span>
+        <div class="label-bar-row">
+          <div class="chip-list" id="global-label-chips"></div>
+          <form class="label-add-form" id="label-add-form">
+            <input id="label-new-input" type="text" maxlength="24" placeholder="ラベル追加..." aria-label="新しいラベル名">
+            <button type="submit" class="small">＋</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- 装着者ラベル -->
+      <div class="drawer-section device-labels-row">
+        <span class="label-bar-title">👤 装着者</span>
+        <label class="wearer-input y27">
+          <span>Y27</span>
+          <input id="wearer-y27" type="text" maxlength="16" placeholder="Player 1" aria-label="Y27の装着者ラベル">
+        </label>
+        <label class="wearer-input oura">
+          <span>Oura</span>
+          <input id="wearer-oura" type="text" maxlength="16" placeholder="Player 2" aria-label="Ouraの装着者ラベル">
+        </label>
+      </div>
+
+      <!-- 計測コントロール（接続中のみ表示） -->
+      <div class="drawer-section" id="live-controls" hidden>
+        <span class="label-bar-title">⚡ 計測コントロール</span>
+        <div class="actions-row" id="live-controls-buttons"></div>
+      </div>
     </div>
-    <div class="device-labels-row">
-      <span class="label-bar-title">👤 装着者ラベル</span>
-      <label class="wearer-input y27">
-        <span>Y27</span>
-        <input id="wearer-y27" type="text" maxlength="16" placeholder="Player 1" aria-label="Y27の装着者ラベル">
-      </label>
-      <label class="wearer-input oura">
-        <span>Oura</span>
-        <input id="wearer-oura" type="text" maxlength="16" placeholder="Player 2" aria-label="Ouraの装着者ラベル">
-      </label>
-      <span class="muted" id="active-label-summary">ラベル未選択（記録時に自動紐付け）</span>
-    </div>
-  </section>
+  </details>
 
   <!-- トースト通知 -->
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <!-- タブ1: 機能別リアルタイム表示 -->
   <main>
+    <!-- タブ1: 機能別リアルタイム表示 -->
     <section id="tab-live" class="tab-page">
-      <div class="panel-head" style="margin-bottom:0.55rem">
-        <div class="mode-pills" role="group" aria-label="表示機能">
-          <button class="mode-pill" data-live-mode="heart" aria-pressed="true">💓 心拍・鼓動</button>
-          <button class="mode-pill" data-live-mode="oxygen" aria-pressed="false">🫧 SpO₂</button>
-          <button class="mode-pill" data-live-mode="motion" aria-pressed="false">⚡ 動き(加速度)</button>
-          <button class="mode-pill" data-live-mode="oura" aria-pressed="false">💍 Oura IBI・体温</button>
-        </div>
-        <div class="actions-row">
-          <button id="live-record-btn" class="primary small">● 記録開始</button>
-        </div>
+      <!-- 機能ごとの上部タブ -->
+      <div class="feature-tabs" role="tablist" aria-label="リアルタイム計測機能">
+        <button class="feature-tab" role="tab" data-live-mode="heart" aria-selected="true">💓 心拍</button>
+        <button class="feature-tab" role="tab" data-live-mode="oxygen" aria-selected="false">🫧 SpO₂</button>
+        <button class="feature-tab" role="tab" data-live-mode="motion" aria-selected="false">⚡ 加速度</button>
+        <button class="feature-tab" role="tab" data-live-mode="oura" aria-selected="false">💍 IBI・体温</button>
       </div>
 
       <!-- 未接続時のクイック案内 -->
       <section class="panel empty-hero" id="live-empty">
         <div class="emoji">✨💓✨</div>
         <h2 style="margin:0">デバイスをつないでリアルタイム計測！</h2>
-        <p class="muted">Y27 / QRing と Oura Gen3 を1台でも、2台同時（別々の装着者ラベル比較）でも楽しめます。</p>
+        <p class="muted">Y27 / QRing と Oura Gen3 を1台でも、2台同時（別々の装着者ラベル）でも表示できます。</p>
         <div class="actions-row" style="justify-content:center">
           <button id="quick-connect-y27" class="primary">Y27 を接続</button>
           <button id="quick-connect-oura" class="secondary">Oura Gen3 を接続</button>
@@ -82,44 +98,8 @@
         </div>
       </section>
 
-      <!-- 1台または2台並列リアルタイムカード -->
-      <div class="live-grid" id="live-cards" hidden></div>
-
-      <!-- 2台同時接続時のリアルタイム比較バー -->
-      <section class="vs-bar" id="vs-bar" hidden>
-        <div class="vs-head">
-          <span id="vs-left" style="color:var(--y27-color)">Player 1</span>
-          <span id="vs-diff">引き分け！</span>
-          <span id="vs-right" style="color:var(--oura-color)">Player 2</span>
-        </div>
-        <div class="vs-track">
-          <div class="vs-fill-y27" id="vs-fill" style="width:50%"></div>
-        </div>
-      </section>
-
-      <!-- 機能別クイック操作（接続中のみ表示） -->
-      <section class="panel" id="live-controls" hidden>
-        <div class="panel-head" style="margin-bottom:0.4rem">
-          <h3 id="live-controls-title">計測コントロール</h3>
-          <span class="muted" id="live-controls-hint">現在の設定ラベルが記録に紐づきます</span>
-        </div>
-        <div class="actions-row" id="live-controls-buttons"></div>
-      </section>
-
-      <!-- 直近60秒のリアルタイムグラフ -->
-      <section class="panel">
-        <div class="panel-head">
-          <div>
-            <h2 id="live-chart-title">直近60秒のリアルタイム推移（心拍）</h2>
-            <p class="muted" id="live-chart-sub">2台接続時は装着者ラベル別に2系列を重ねて表示します</p>
-          </div>
-          <div class="chart-legend" id="live-chart-legend"></div>
-        </div>
-        <div class="chart-wrap">
-          <canvas id="live-chart" role="img" aria-label="直近60秒のリアルタイムグラフ"></canvas>
-        </div>
-        <div class="stats-strip" id="live-stats"></div>
-      </section>
+      <!-- 1台または2台それぞれのカード（数値＋個別60秒グラフが1画面に収まる構成） -->
+      <div class="live-stack" id="live-cards" hidden></div>
     </section>
 
     <!-- タブ2: 全データリアルタイム記録 -->
@@ -140,9 +120,9 @@
         </div>
 
         <div class="stats-strip" style="margin-top:0.85rem">
-          <div class="stat-box"><span>記録件数（測定値）</span><strong id="rec-count-readings">0</strong></div>
-          <div class="stat-box"><span>生パケット数</span><strong id="rec-count-packets">0</strong></div>
-          <div class="stat-box"><span>イベント/マーカー</span><strong id="rec-count-events">0</strong></div>
+          <div class="stat-box"><span>測定値</span><strong id="rec-count-readings">0</strong></div>
+          <div class="stat-box"><span>生パケット</span><strong id="rec-count-packets">0</strong></div>
+          <div class="stat-box"><span>マーカー等</span><strong id="rec-count-events">0</strong></div>
           <div class="stat-box"><span>付与ラベル</span><strong id="rec-active-labels">なし</strong></div>
         </div>
 
@@ -176,11 +156,8 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h3>直近60秒の記録モニタ（心拍）</h3>
+          <h3>記録モニタ（イベントログ）</h3>
           <span class="muted" id="rec-live-summary">待機中</span>
-        </div>
-        <div class="chart-wrap" style="height:170px">
-          <canvas id="rec-chart" role="img" aria-label="記録中の直近60秒グラフ"></canvas>
         </div>
         <ul class="event-feed" id="rec-event-feed"></ul>
       </section>
@@ -328,10 +305,8 @@
       <button type="submit" class="small">＋追加</button>
     </form>
     <div class="stats-strip" id="dlg-summary" style="margin-bottom:0.75rem"></div>
-    <div class="chart-wrap" style="height:200px;margin-bottom:0.75rem">
-      <canvas id="dlg-chart"></canvas>
-    </div>
-    <div class="actions-row" style="justify-content:space-between">
+    <div id="dlg-charts" class="dlg-charts"></div>
+    <div class="actions-row" style="justify-content:space-between;margin-top:0.75rem">
       <div class="actions-row">
         <button id="dlg-csv" class="primary small">📥 CSV出力</button>
         <button id="dlg-json" class="secondary small">📦 JSON出力</button>
