@@ -1,0 +1,8 @@
+{
+  "source": "synthetic",
+  "frames": [
+    {"service": "180d", "characteristic": "2a37", "hex": "10 4B 33 03", "expected": {"heartRate": 75, "rrInterval": 0.7998046875}},
+    {"service": "180f", "characteristic": "2a19", "hex": "54", "expected": {"battery": 84}},
+    {"service": "1822", "characteristic": "2a5f", "hex": "00 62 00 4B 00", "expected": {"oxygen": 98, "pulseRate": 75}}
+  ]
+}

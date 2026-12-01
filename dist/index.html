@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101716">
+<meta name="description" content="Android版 Chrome でウェアラブルのBLEデータを確認・記録する検証ツール">
+<title>BLE Wearable Lab</title>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./app.mjs"></script>
+</head>
+<body>
+<div class="shell">
+<aside class="rail">
+  <a class="brand" href="#live"><span class="brand-mark" aria-hidden="true">∿</span><span>Wearable Lab<small>Bluetooth LE</small></span></a>
+  <nav aria-label="画面">
+    <a href="#live" data-tab="live"><span aria-hidden="true">∿</span>ライブ</a>
+    <a href="#gatt" data-tab="gatt"><span aria-hidden="true">⌘</span>GATT</a>
+    <a href="#history" data-tab="history"><span aria-hidden="true">◷</span>機器履歴</a>
+    <a href="#sessions" data-tab="sessions"><span aria-hidden="true">▤</span>セッション</a>
+  </nav>
+  <div class="rail-foot"><span class="dot"></span> 端末内に保存</div>
+</aside>
+<main>
+  <header class="top"><div><h1 id="page-title">ライブモニター</h1><p id="page-desc">ウェアラブルの測定値と受信パケットをリアルタイムで確認。</p></div><span class="status" id="link-status"><span class="dot"></span>未接続</span></header>
+  <div role="status" id="message" class="notice" hidden></div>
+  <section id="live" class="page">
+    <section class="panel connection" aria-labelledby="connection-title">
+      <div class="section-head"><div><h2 id="connection-title">デバイス接続</h2><p id="device-info">Android版 Chrome で近くのデバイスを選択</p></div><div class="actions"><button id="demo" class="secondary">デモを開始</button><button id="connect" class="primary">デバイスを選択</button><button id="disconnect" hidden>切断</button><button id="reconnect" hidden>再接続</button></div></div>
+      <details><summary>接続モード・環境診断</summary>
+        <div class="settings"><label>接続モード<select id="mode"><option value="standard">標準健康機器</option><option value="qring">QRing互換候補</option><option value="generic">汎用 BLE</option></select></label><label>追加サービス UUID<input id="extra" placeholder="例 0x180D、カンマ区切り" spellcheck="false"></label></div>
+        <p>追加 UUID はデバイスを選び直すと反映されます。標準モードで見つからない場合は汎用モードを試し、専用アプリの接続を解除してください。</p>
+        <div id="diagnostics" class="diagnostics"></div>
+      </details>
+    </section>
+    <div class="metrics" id="metrics"></div>
+    <section class="panel graph">
+      <div class="section-head"><div><h2>測定トレンド</h2><p id="chart-context">直近60秒の受信値</p></div><div class="segmented" aria-label="グラフの項目"><button id="chart-heart" aria-pressed="true">心拍</button><button id="chart-oxygen" aria-pressed="false">SpO₂</button></div></div>
+      <div class="plot"><canvas id="chart" role="img" aria-label="測定値の推移"></canvas><div class="plot-empty" id="plot-empty">測定値を待機中</div></div>
+      <div class="stats" id="stats"></div>
+    </section>
+    <section class="panel controls"><div class="section-head"><div><h2>計測と記録</h2><p id="capture-status">ログは停止中</p></div><div class="actions"><button id="measure-heart">心拍を購読</button><button id="measure-oxygen">SpO₂を購読</button><button id="measure-stop" disabled>購読停止</button><button id="record" class="primary">ログ開始</button></div></div><label class="check"><input type="checkbox" id="wake">画面消灯を防ぐ</label></section>
+  </section>
+  <section id="gatt" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>サービスと特性</h2><p id="gatt-info">接続すると許可済みのGATTサービスが表示されます。</p></div><div class="actions"><button id="read-all">一括読取</button><button id="subscribe-all">一括購読</button><button id="unsubscribe-all">一括解除</button></div></div><div id="services"></div><p class="hint">一覧にないサービスは、追加 UUID を指定して選び直してください。標準仕様で解釈できない応答は HEX で保持します。</p></section>
+    <section class="panel"><div class="section-head"><div><h2>通信ログ</h2><p>最新300件を表示</p></div><div class="actions"><input id="packet-filter" aria-label="通信ログのフィルター" placeholder="UUID・操作・HEXで絞り込み"><button id="copy">表示分をコピー</button></div></div><div class="table-scroll" id="packets"></div></section>
+  </section>
+  <section id="history" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>デバイス内の履歴</h2><p>日付範囲を指定して、履歴取得の対応状況を確認。</p></div></div>
+      <form id="history-form" class="settings"><label>開始日<input type="date" id="date-from" required></label><label>終了日<input type="date" id="date-to" required></label><button type="submit" class="secondary">対応状況を確認</button></form>
+      <p id="history-info">QRing互換性と履歴取得は実機検証待ちです。</p><div id="history-results" class="table-scroll"></div>
+    </section>
+  </section>
+  <section id="sessions" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>保存済みセッション</h2><p>実機とデモの記録を再表示・出力できます。</p></div><button id="clear" class="danger">全消去</button></div><div id="session-list"></div></section>
+    <section class="panel" id="saved-detail" hidden><div class="section-head"><div><h2 id="saved-name">保存ログ</h2><p id="saved-summary"></p></div><div class="actions"><button id="csv">CSV</button><button id="json" class="secondary">JSON</button></div></div><div class="table-scroll" id="saved-readings"></div></section>
+  </section>
+</main>
+</div>
+</body>
+</html>

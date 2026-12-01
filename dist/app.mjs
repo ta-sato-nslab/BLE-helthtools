@@ -1,0 +1,817 @@
+import { parsePacket, uuid } from './protocol.mjs'
+import { SessionStore } from './storage.mjs'
+
+const $ = id => document.getElementById(id)
+const standard = [0x180d, 0x180f, 0x180a, 0x1822, 0x1809, 0x1814, 0x1816].map(value => uuid(value))
+const qring = ['6e40fff0-b5a3-f393-e0a9-e50e24dcca9e', 'de5bf728-d711-4e47-af26-65e3012a5dc7']
+const names = new Map([...standard.map((id, index) => [id, ['Heart Rate', 'Battery', 'Device Information', 'Pulse Oximeter', 'Health Thermometer', 'Running Speed and Cadence', 'Cycling Speed and Cadence'][index]]), [qring[0], 'QRing候補 通信'], [qring[1], 'QRing候補 Big Data']])
+const metricLabels = {heartRate:'心拍数', oxygen:'血中酸素 SpO₂', rrInterval:'RR間隔', battery:'バッテリー', manufacturer:'メーカー', model:'型番', firmware:'FW', batteryStatus:'充電状態', pulseRate:'脈拍', energyExpended:'消費エネルギー'}
+const tabs = {
+  live: ['ライブモニター','ウェアラブルの測定値と受信パケットをリアルタイムで確認。'],
+  gatt: ['GATT Explorer','許可されたサービスを探索し、読み取りと通知を確認。'],
+  history: ['機器履歴','機器に保存されたデータの取得可否を確認。'],
+  sessions: ['セッション','端末に保存したログの確認とエクスポート。']
+}
+const store = new SessionStore()
+const parserVersion = 'standard-gatt/1'
+const now = () => new Date().toISOString()
+const identifier = () => crypto.randomUUID()
+const time = date => date ? new Date(date).toLocaleTimeString('ja-JP', {hour12:false}) : '—'
+const elapsed = start => {
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000))
+  return [Math.floor(seconds / 60), seconds % 60].map(part => String(part).padStart(2, '0')).join(':')
+}
+const err = error => [error?.name, error?.message].filter(Boolean).join(' · ') || String(error)
+const emptyBatch = () => ({packets:[], readings:[], events:[]})
+let state = 'idle', device, server, started, lastReceived, requested = [], connectionMode
+let demoTimer, demoTick = 0, demoMetric, wakeLock, storageReady = false, btAvailable = '確認中'
+let liveMetric
+let services = [], subscriptions = new Map(), liveSubscription = [], operation = Promise.resolve()
+let values = new Map(), series = {heartRate:[], oxygen:[]}, packets = [], summaries = {}, chartMetric = 'heartRate'
+let capture, pending = emptyBatch(), writes = Promise.resolve(), storageFailure = false, saved
+let refreshHandle, busy = false, lastGap = false, flushTimer, closingCapture = false
+
+function el(tag, content, className) {
+  const element = document.createElement(tag)
+  if (content !== undefined) element.textContent = content
+  if (className) element.className = className
+  return element
+}
+function button(label, callback) {
+  const element = el('button', label)
+  element.addEventListener('click', callback)
+  return element
+}
+function notify(message, error = false) {
+  $('message').textContent = message
+  $('message').dataset.error = error
+  $('message').hidden = !message
+}
+function diagnose() {
+  const policy = document.permissionsPolicy ?? document.featurePolicy
+  let policyState = '判定不可'
+  try { if (policy?.features?.().includes('bluetooth')) policyState = policy.allowsFeature('bluetooth') ? '許可' : '拒否' } catch {}
+  const rows = {
+    '保護された接続': isSecureContext ? '有効' : '無効',
+    'トップレベル': self === top ? 'はい' : 'いいえ',
+    'Web Bluetooth': navigator.bluetooth ? '対応' : '利用不可',
+    'Bluetooth': navigator.bluetooth ? btAvailable : '利用不可',
+    'Permissions Policy': policyState,
+    'IndexedDB': storageReady ? '利用可能' : '利用不可 / 確認中',
+    'Wake Lock': navigator.wakeLock ? (wakeLock ? '有効' : '対応') : '利用不可'
+  }
+  $('diagnostics').replaceChildren(...Object.entries(rows).map(([name, value]) => el('span', name + ' · ' + value)))
+  return policyState
+}
+function configureStatus() {
+  const labels = {idle:'未接続',selecting:'選択中',connecting:'接続中',connected:'接続済み',demo:'デモ',disconnected:'切断済み'}
+  const status = $('link-status')
+  status.dataset.state = state
+  status.replaceChildren(el('span', '', 'dot'), document.createTextNode(labels[state]))
+  const active = state === 'connected' || state === 'demo'
+  $('connect').hidden = active
+  $('connect').disabled = busy || closingCapture || !!capture || !navigator.bluetooth || !isSecureContext || self !== top
+  $('disconnect').hidden = !active
+  $('disconnect').textContent = state === 'demo' ? 'デモを終了' : '切断'
+  $('demo').hidden = active
+  $('demo').disabled = busy || closingCapture || !!capture
+  $('reconnect').hidden = state !== 'disconnected' || !device
+  $('reconnect').disabled = busy || closingCapture
+  $('record').disabled = !storageReady || (!active && !capture) || busy || closingCapture
+  $('record').textContent = capture ? 'ログ停止' : 'ログ開始'
+  $('mode').disabled = busy || active || !!capture
+  $('extra').disabled = busy || active || !!capture
+  $('capture-status').textContent = capture ? (storageFailure ? '保存エラーあり · 記録中' : '記録中 · ' + elapsed(Date.parse(capture.startedAt))) : 'ログは停止中'
+  $('measure-heart').disabled = busy || !(state === 'demo' || getMeasurement('heartRate').length)
+  $('measure-oxygen').disabled = busy || !(state === 'demo' || getMeasurement('oxygen').length)
+  $('measure-stop').disabled = busy || (!demoMetric && !liveSubscription.length)
+  $('read-all').disabled = busy || state !== 'connected' || !allCharacteristics().some(item => item.properties.read)
+  $('subscribe-all').disabled = busy || state !== 'connected' || !allCharacteristics().some(canSubscribe)
+  $('unsubscribe-all').disabled = busy || state !== 'connected' || !subscriptions.size
+  $('wake').disabled = !navigator.wakeLock
+  const identity = device?.name || (device ? '名称未公開の機器' : 'Android版 Chrome で近くのデバイスを選択')
+  const protocol = [values.get('manufacturer')?.value, values.get('model')?.value, values.get('firmware')?.value].filter(Boolean)
+  $('device-info').textContent = [state === 'demo' ? 'シミュレーションデバイス' : identity,
+    device && state !== 'demo' ? 'ID ' + device.id : '', ...protocol,
+    started && active ? '接続 ' + elapsed(started) : '',
+    lastReceived ? '最終受信 ' + time(lastReceived) : ''].filter(Boolean).join(' · ')
+}
+function selectTab() {
+  const target = location.hash.slice(1)
+  const key = Object.hasOwn(tabs,target) ? target : 'live'
+  for (const page of document.querySelectorAll('.page')) page.hidden = page.id !== key
+  for (const link of document.querySelectorAll('[data-tab]')) {
+    if (link.dataset.tab === key) link.setAttribute('aria-current', 'page')
+    else link.removeAttribute('aria-current')
+  }
+  $('page-title').textContent = tabs[key][0]
+  $('page-desc').textContent = tabs[key][1]
+  if (key === 'sessions') updateSessionList().catch(reportError)
+  refresh()
+}
+function reportError(error) { notify(err(error), true) }
+function messageFor(error) {
+  if (error?.name === 'NotFoundError') return 'デバイスを選択できませんでした。電源、専用アプリの接続、接続モードを確認してください。'
+  if (error?.name === 'SecurityError' || error?.name === 'NotAllowedError') return 'Bluetoothへのアクセスが拒否されました。端末とChromeの権限を確認してください。' + ' ' + err(error)
+  return err(error)
+}
+function serviceOptions() {
+  const entries = $('extra').value.split(/[\s、,]+/).filter(Boolean)
+  const extras = entries.map(entry => {
+    if (/^(?:0x)?[0-9a-f]{4}(?:[0-9a-f]{4})?$/i.test(entry)) return entry.replace(/^0x/i,'').toLowerCase().padStart(8,'0') + '-0000-1000-8000-00805f9b34fb'
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(entry)) return entry.toLowerCase()
+    throw new Error('サービスUUIDの形式を確認してください。' + ' ' + entry)
+  })
+  connectionMode = $('mode').value
+  requested = [...new Set([...standard, ...(connectionMode === 'standard' ? [] : qring), ...extras])]
+  return connectionMode === 'standard'
+    ? {filters: [standard[0], standard[3]].map(id => ({services:[id]})), optionalServices:requested}
+    : {acceptAllDevices:true, optionalServices:requested}
+}
+async function chooseDevice() {
+  if (busy || capture || closingCapture) return
+  let options
+  try { options = serviceOptions() } catch (error) { reportError(error); return }
+  const previous = state
+  const previousRequested = previous === 'disconnected' ? deviceRequested : requested
+  const previousMode = deviceMode
+  busy = true
+  state = 'selecting'
+  notify('')
+  configureStatus()
+  try {
+    const choice = await navigator.bluetooth.requestDevice(options)
+    device?.removeEventListener('gattserverdisconnected', disconnected)
+    device = choice
+    deviceRequested = [...requested]
+    deviceMode = connectionMode
+    device.addEventListener('gattserverdisconnected', disconnected)
+    resetLive()
+    await connectDevice()
+  } catch (error) {
+    if (state === 'selecting') { state = previous; requested = previousRequested; connectionMode = previousMode }
+    notify(messageFor(error), true)
+  } finally { busy = false; configureStatus() }
+}
+let deviceRequested = [], deviceMode
+async function connectDevice() {
+  state = 'connecting'
+  configureStatus()
+  try {
+    server = await device.gatt.connect()
+    state = 'connected'
+    started = Date.now()
+    await discover()
+    if (!server?.connected) throw new Error('探索中に接続が切断されました。')
+    writeEvent('connected', device.name || device.id)
+    if (capture) saveMetadata()
+    if (storageReady) store.saveProfile({id:device.id, name:device.name ?? null, lastSeenAt:now(), gatt:snapshot()}).catch(reportError)
+  } catch (error) {
+    if (device.gatt?.connected) device.gatt.disconnect()
+    if (state !== 'disconnected') disconnected()
+    throw error
+  } finally { configureStatus(); refresh() }
+}
+async function discover() {
+  let accessible = []
+  try { accessible = await server.getPrimaryServices() }
+  catch (error) { logError('サービス列挙', null, error) }
+  if (!accessible.length && server?.connected) {
+    for (const id of requested) {
+      if (!server?.connected) break
+      try { accessible.push(await server.getPrimaryService(id)) }
+      catch (error) {
+        if (error.name !== 'NotFoundError') logError('サービス取得', {uuid:'', service:{uuid:id}}, error)
+      }
+    }
+  }
+  services = []
+  for (const service of accessible) {
+    let characteristics = []
+    try { characteristics = await service.getCharacteristics() }
+    catch (error) { logError('特性列挙', {uuid:'', service}, error) }
+    if (!server?.connected) break
+    services.push({uuid:service.uuid, characteristics})
+  }
+  renderServices()
+  for (const item of allCharacteristics()) {
+    if (item.properties.read && [standard[1],standard[2]].includes(item.service.uuid)) await readCharacteristic(item)
+    if (!server?.connected) break
+  }
+}
+function disconnected() {
+  if (state === 'disconnected') return
+  writeEvent('disconnected', 'GATT接続終了')
+  clearSubscriptions()
+  services = []
+  server = null
+  state = 'disconnected'
+  renderServices()
+  configureStatus()
+}
+async function reconnect() {
+  if (busy || closingCapture || state !== 'disconnected' || !device) return
+  busy = true
+  notify('')
+  try { await connectDevice() }
+  catch (error) { notify(messageFor(error), true) }
+  finally { busy = false; configureStatus() }
+}
+function disconnect() {
+  if (state === 'demo') {
+    clearInterval(demoTimer)
+    demoMetric = null
+    state = 'idle'
+    writeEvent('demo-ended','デモ終了')
+    if (capture) stopCapture().catch(reportError)
+    resetLive()
+  } else if (device?.gatt.connected) {
+    device.gatt.disconnect()
+    disconnected()
+    if (capture) notify('切断を記録しました。再接続するか、ログを停止できます。')
+  }
+  configureStatus()
+}
+function clearSubscriptions() {
+  for (const [item, entry] of subscriptions) item.removeEventListener('characteristicvaluechanged', entry.listener)
+  subscriptions.clear()
+  liveSubscription = []
+  liveMetric = null
+}
+function allCharacteristics() { return services.flatMap(service => service.characteristics) }
+function canSubscribe(item) { return item.properties.notify || item.properties.indicate }
+function getMeasurement(metric) {
+  const wanted = metric === 'heartRate' ? [uuid(0x2a37)] : [uuid(0x2a5f),uuid(0x2a5e)]
+  return allCharacteristics().filter(item => wanted.includes(item.uuid) && canSubscribe(item))
+}
+function propNames(item) {
+  return ['read','notify','indicate','write','writeWithoutResponse','broadcast','authenticatedSignedWrites','reliableWrite','writableAuxiliaries'].filter(prop => item.properties[prop])
+}
+function snapshot() {
+  return services.map(service => ({uuid:service.uuid, characteristics:service.characteristics.map(item => ({uuid:item.uuid, properties:propNames(item)}))}))
+}
+function queueIO(task) {
+  const pendingOperation = operation.then(task)
+  operation = pendingOperation.catch(() => {})
+  pendingOperation.catch(reportError)
+  return pendingOperation
+}
+async function readCharacteristic(item) {
+  if (state !== 'connected') return
+  try { acceptPacket(item, await item.readValue(), 'read') }
+  catch (error) { logError('read', item, error) }
+}
+async function subscribe(item, owner) {
+  if (state !== 'connected') return false
+  const existing = subscriptions.get(item)
+  if (existing) { existing.owners.add(owner); return true }
+  const listener = event => {
+    if (event.target.value && state === 'connected') acceptPacket(item, event.target.value, 'notify')
+  }
+  item.addEventListener('characteristicvaluechanged', listener)
+  try {
+    await item.startNotifications()
+    if (state !== 'connected' || !allCharacteristics().includes(item)) {
+      item.removeEventListener('characteristicvaluechanged', listener)
+      return false
+    }
+    subscriptions.set(item, {listener, owners:new Set([owner])})
+    writeEvent('subscribe', item.uuid)
+    return true
+  } catch (error) {
+    item.removeEventListener('characteristicvaluechanged', listener)
+    logError('subscribe', item, error)
+    return false
+  }
+}
+async function unsubscribe(item, owner) {
+  const entry = subscriptions.get(item)
+  if (!entry) return true
+  if (owner && entry.owners.size > 1) { entry.owners.delete(owner); return true }
+  try {
+    if (state === 'connected') await item.stopNotifications()
+    item.removeEventListener('characteristicvaluechanged', entry.listener)
+    subscriptions.delete(item)
+    writeEvent('unsubscribe', item.uuid)
+    return true
+  } catch (error) { logError('unsubscribe',item,error); return false }
+}
+async function stopMeasurement() {
+  if (state === 'demo') {
+    demoMetric = null
+    writeEvent('measurement-stopped','デモ')
+  } else {
+    const remaining = []
+    for (const item of liveSubscription) if (!await unsubscribe(item,'live')) remaining.push(item)
+    liveSubscription = remaining
+    if (!remaining.length) liveMetric = null
+  }
+  renderServices()
+  configureStatus()
+  return !liveSubscription.length
+}
+async function measure(metric) {
+  setChart(metric)
+  if (!await stopMeasurement()) { notify('前の購読を解除できませんでした。',true); return }
+  if (state === 'demo') {
+    demoMetric = metric
+    writeEvent('measurement-started',metric)
+    demoSample()
+  } else {
+    for (const item of getMeasurement(metric)) if (await subscribe(item,'live')) liveSubscription.push(item)
+    if (liveSubscription.length) liveMetric = metric
+    else notify('選択した測定値を購読できませんでした。GATTの通信ログを確認してください。',true)
+  }
+  renderServices()
+  configureStatus()
+}
+function renderServices() {
+  const container = $('services')
+  const open = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.uuid))
+  container.replaceChildren()
+  $('gatt-info').textContent = state === 'connected' ? '許可済みサービス ' + services.length + ' 件 · 特性 ' + allCharacteristics().length + ' 件' : '接続すると許可済みのGATTサービスが表示されます。'
+  for (const service of services) {
+    const details = el('details', undefined, 'service')
+    details.dataset.uuid = service.uuid
+    details.open = open.has(service.uuid) || services.length === 1
+    details.append(el('summary', (names.get(service.uuid) ?? 'カスタムサービス') + ' · ' + service.characteristics.length + ' 件'), el('code',service.uuid,'uuid'))
+    for (const item of service.characteristics) {
+      const row = el('div', undefined, 'characteristic')
+      const info = el('div')
+      info.append(el('code', item.uuid, 'uuid'), ...propNames(item).map(prop => el('span',prop,'tag')))
+      const controls = el('div', undefined, 'actions')
+      if (item.properties.read) controls.append(button('読取', () => queueIO(() => readCharacteristic(item))))
+      if (canSubscribe(item)) controls.append(button(subscriptions.has(item) ? '解除' : '購読', () => queueIO(async () => {
+        if (subscriptions.has(item)) {
+          if (await unsubscribe(item)) liveSubscription = liveSubscription.filter(active => active !== item)
+        } else await subscribe(item, 'explorer')
+        renderServices(); configureStatus()
+      })))
+      row.append(info, controls)
+      details.append(row)
+    }
+    container.append(details)
+  }
+}
+
+function resetLive() {
+  lastReceived = null
+  lastGap = false
+  values = new Map()
+  series = {heartRate:[], oxygen:[]}
+  summaries = {}
+  packets = []
+  refresh()
+}
+function writeEvent(type, detail) {
+  if (!capture) return
+  pending.events.push({id:identifier(), sessionId:capture.id, receivedAt:now(), type, detail})
+  scheduleFlush()
+}
+function logError(operationName, item, error) {
+  addPacket({operation:operationName, serviceUuid:item?.service.uuid, characteristicUuid:item?.uuid, direction:'—',
+    receivedAt:now(), hex:'', byteLength:0, bytes:[], parseStatus:'error', summary:'', error:err(error)})
+  if (capture) writeEvent('gatt-error',operationName + ' · ' + err(error))
+}
+function addPacket(data) {
+  const packet = {id:identifier(), sessionId:capture?.id ?? null, elapsedMs:started ? Date.now() - started : null,
+    source:state === 'demo' ? 'demo' : 'device', ...data}
+  packets.push(packet)
+  if (packets.length > 300) packets.shift()
+  if (capture) { pending.packets.push(packet); scheduleFlush() }
+  refresh()
+  return packet
+}
+function acceptPacket(item, view, kind) {
+  const receivedAt = now()
+  lastReceived = receivedAt
+  const bytes = Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+  const hex = bytes.map(byte => byte.toString(16).padStart(2,'0').toUpperCase()).join(' ')
+  const result = parsePacket(item.service.uuid, item.uuid, view)
+  const packet = addPacket({receivedAt, direction:'RX', operation:kind, serviceUuid:item.service.uuid, characteristicUuid:item.uuid,
+    hex, bytes, byteLength:bytes.length, parseStatus:result.status, summary:result.summary, error:null})
+  for (const reading of result.readings) acceptReading(reading, packet)
+}
+function acceptReading(data, packet) {
+  const reading = {id:identifier(), sessionId:capture?.id ?? null, receivedAt:packet.receivedAt, deviceTimestamp:null,
+    source:packet.source, protocol:'standard-gatt', parserVersion, quality:packet.source === 'demo' ? 'simulated' : 'decoded',
+    packetId:packet.id, ...data}
+  const previous = values.get(reading.metric)
+  values.set(reading.metric, reading)
+  if (Object.hasOwn(series,reading.metric) && Number.isFinite(reading.value)) {
+    const samples = series[reading.metric]
+    const t = Date.parse(reading.receivedAt)
+    samples.push({x:t,y:reading.value})
+    while (samples.length > 3000 || samples[0]?.x < t - 65_000) samples.shift()
+    const stats = summaries[reading.metric] ??= {n:0, total:0, min:Infinity, max:-Infinity, intervals:[], maxGap:0}
+    stats.n++
+    stats.total += reading.value
+    stats.min = Math.min(stats.min, reading.value)
+    stats.max = Math.max(stats.max, reading.value)
+    if (previous) {
+      const interval = t - Date.parse(previous.receivedAt)
+      stats.intervals.push(interval)
+      if (stats.intervals.length > 300) stats.intervals.shift()
+      stats.maxGap = Math.max(stats.maxGap, interval)
+    }
+  }
+  if (capture) { pending.readings.push(reading); scheduleFlush() }
+}
+function scheduleFlush() {
+  if (!flushTimer && !storageFailure && !closingCapture) flushTimer = setTimeout(() => { flushTimer = null; flush().catch(persistError) }, 850)
+}
+function persistError(error) {
+  storageFailure = true
+  notify('端末への保存に失敗しました。ログ停止で再試行できます。' + ' ' + err(error),true)
+  configureStatus()
+}
+function enqueueWrite(task) {
+  const result = writes.then(task)
+  writes = result.catch(() => {})
+  return result
+}
+function flush() {
+  return enqueueWrite(async () => {
+    if (!Object.values(pending).some(rows => rows.length)) return
+    const batch = pending
+    pending = emptyBatch()
+    try { await store.append(batch) }
+    catch (error) {
+      for (const key of Object.keys(batch)) pending[key] = batch[key].concat(pending[key])
+      throw error
+    }
+  })
+}
+function saveMetadata() {
+  if (!capture) return
+  const metadata = {...capture, gatt:snapshot()}
+  capture.gatt = metadata.gatt
+  enqueueWrite(() => store.saveSession(metadata)).catch(persistError)
+}
+async function startCapture() {
+  if (capture || closingCapture || !storageReady || !['connected','demo'].includes(state)) return
+  const gatt = snapshot()
+  const session = {id:identifier(), startedAt:now(), endedAt:null, source:state === 'demo' ? 'demo' : 'device',
+    deviceName:state === 'demo' ? 'シミュレーションデバイス' : device?.name ?? null,
+    deviceId:state === 'demo' ? null : device?.id ?? null, connectionMode:state === 'demo' ? 'demo' : connectionMode,
+    requestedServices:state === 'demo' ? [] : [...requested], parserVersion, gatt,
+    environment:{userAgent:navigator.userAgent, secureContext:isSecureContext, topLevel:self === top, bluetoothAvailability:btAvailable,
+      permissionsPolicy:diagnose(), wakeLock:!!wakeLock, timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone}}
+  closingCapture = true
+  configureStatus()
+  try {
+    await store.saveSession(session)
+    if (!['connected','demo'].includes(state)) {
+      await store.saveSession({...session,endedAt:now()})
+      notify('ログ開始中に接続が切断されました。',true)
+      return
+    }
+    capture = session
+    storageFailure = false
+    $('capture-status').textContent = '記録中'
+    writeEvent('capture-started','ログ開始')
+    if (state === 'demo') demoSample()
+    notify('')
+  } finally { closingCapture = false; scheduleFlush(); configureStatus() }
+}
+async function stopCapture() {
+  if (!capture || closingCapture) return
+  clearTimeout(flushTimer)
+  flushTimer = null
+  closingCapture = true
+  configureStatus()
+  try {
+    writeEvent('capture-stopped','ログ停止')
+    await flush()
+    const session = {...capture, endedAt:now()}
+    while (Object.values(pending).some(rows => rows.length)) await flush()
+    // Stop accepting samples into this session before the final database write.
+    capture = null
+    try { await enqueueWrite(() => store.saveSession(session)) }
+    catch (error) { capture = session; throw error }
+    storageFailure = false
+    notify('セッションを保存しました。')
+    if (!$('sessions').hidden) await updateSessionList()
+  } catch (error) { persistError(error) }
+  finally { closingCapture = false; configureStatus() }
+}
+function startDemo() {
+  if (busy || capture || state === 'connected') return
+  resetLive()
+  state = 'demo'
+  started = Date.now()
+  demoTick = 0
+  demoMetric = 'heartRate'
+  const battery = {service:{uuid:standard[1]}, uuid:uuid(0x2a19)}
+  acceptPacket(battery, new DataView(Uint8Array.of(84).buffer),'demo')
+  demoSample()
+  demoTimer = setInterval(demoSample,1000)
+  notify('デモモードです。値と通信ログはシミュレーションです。')
+  configureStatus()
+}
+function demoSample() {
+  if (state !== 'demo' || !demoMetric) return
+  demoTick++
+  const bpm = Math.round(73 + Math.sin(demoTick / 3) * 6 + Math.sin(demoTick / 1.8) * 2)
+  const rr = Math.round(61440 / bpm)
+  if (demoMetric === 'heartRate') {
+    acceptPacket({service:{uuid:standard[0]},uuid:uuid(0x2a37)}, new DataView(Uint8Array.of(0x10,bpm,rr & 255,rr >> 8).buffer),'demo')
+  } else {
+    const oxygen = Math.round(97 + Math.sin(demoTick / 3))
+    acceptPacket({service:{uuid:standard[3]},uuid:uuid(0x2a5f)}, new DataView(Uint8Array.of(0,oxygen,0,bpm,0).buffer),'demo')
+  }
+}
+function formatValue(value, metric) {
+  if (value == null) return '未確認'
+  if (metric === 'rrInterval') return Math.round(value * 1000).toString()
+  return typeof value === 'number' ? Number(value.toFixed(2)).toString() : String(value)
+}
+function renderMetrics() {
+  const items = ['heartRate','oxygen','rrInterval','battery']
+  const units = ['BPM','%','ms','%']
+  $('metrics').replaceChildren(...items.map((metric,index) => {
+    const card = el('div',undefined,'metric')
+    const value = values.get(metric)?.value
+    card.append(el('h2',metricLabels[metric]),el('strong',formatValue(value,metric),value == null ? 'empty' : ''))
+    if (value != null) card.append(el('small',units[index]))
+    return card
+  }))
+}
+function setChart(metric) {
+  chartMetric = metric
+  $('chart-heart').setAttribute('aria-pressed',metric === 'heartRate')
+  $('chart-oxygen').setAttribute('aria-pressed',metric === 'oxygen')
+  refresh()
+}
+function drawChart() {
+  const canvas = $('chart')
+  const width = canvas.clientWidth, height = canvas.clientHeight
+  if (!width || !height) return
+  const scale = Math.min(devicePixelRatio || 1,2)
+  canvas.width = Math.round(width * scale)
+  canvas.height = Math.round(height * scale)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.scale(scale,scale)
+  const end = Date.now(), from = end - 60_000
+  const points = series[chartMetric].filter(point => point.x >= from)
+  const oxygen = chartMetric === 'oxygen'
+  const lo = Math.min(oxygen ? 90 : 50,...points.map(point => Math.floor(point.y / 10) * 10))
+  const hi = Math.max(oxygen ? 100 : 100,...points.map(point => Math.ceil(point.y / 10) * 10))
+  const left = 35, right = width - 12, top = 10, bottom = height - 25
+  const x = value => left + ((value - from) / 60_000) * (right - left)
+  const y = value => bottom - (value - lo) / (hi - lo) * (bottom - top)
+  ctx.font = '11px system-ui'
+  ctx.fillStyle = '#9db2a7'
+  ctx.strokeStyle = '#34473d'
+  ctx.textAlign = 'right'
+  for (let index = 0; index <= 4; index++) {
+    const value = lo + (hi - lo) * index / 4
+    const row = y(value)
+    ctx.beginPath(); ctx.moveTo(left,row); ctx.lineTo(right,row); ctx.stroke()
+    ctx.fillText(String(Math.round(value)),left - 7,row + 4)
+  }
+  ctx.textAlign = 'center'
+  for (let index = 0; index < 5; index++) {
+    const label = index === 4 ? '現在' : '−' + (60 - index * 15) + '秒'
+    const column = left + (right - left) * index / 4
+    ctx.fillText(label,Math.min(width - 13,column),height - 5)
+  }
+  ctx.strokeStyle = oxygen ? '#97ddec' : '#a9f0b3'
+  ctx.fillStyle = ctx.strokeStyle
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  for (const [index, point] of points.entries()) {
+    if (!index || point.x - points[index-1].x > 5000) ctx.moveTo(x(point.x),y(point.y))
+    else ctx.lineTo(x(point.x),y(point.y))
+  }
+  ctx.stroke()
+  if (points.length) {
+    const last = points.at(-1)
+    ctx.beginPath(); ctx.arc(x(last.x),y(last.y),3,0,Math.PI*2); ctx.fill()
+  }
+  $('plot-empty').hidden = !!points.length
+  const stats = summaries[chartMetric]
+  const sorted = stats?.intervals.toSorted((a,b) => a-b) ?? []
+  const mid = Math.floor(sorted.length/2)
+  const median = sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2
+  const data = [['最小',stats?.min],['最大',stats?.max],['平均',stats ? stats.total/stats.n : null],
+    ['受信間隔（中央値）',sorted.length ? (median/1000).toFixed(2)+' s' : null],
+    ['最大受信間隔',sorted.length ? (stats.maxGap/1000).toFixed(2)+' s' : null],['件数',stats?.n ?? 0]]
+  $('stats').replaceChildren(...data.map(([label,value]) => {
+    const item = el('div',undefined,'stat')
+    item.append(el('span',label),el('b',typeof value === 'number' ? value.toLocaleString('ja-JP',{maximumFractionDigits:1}) : value ?? '—'))
+    return item
+  }))
+}
+function table(headers, rows, emptyText) {
+  if (!rows.length) return el('p',emptyText)
+  const result = el('table'), head = result.createTHead().insertRow(), body = result.createTBody()
+  for (const header of headers) { const cell = el('th',header); cell.scope = 'col'; head.append(cell) }
+  for (const data of rows) {
+    const row = body.insertRow()
+    for (const entry of data) {
+      const cell = row.insertCell()
+      if (entry instanceof Node) cell.append(entry)
+      else cell.textContent = entry ?? '—'
+    }
+  }
+  return result
+}
+function filteredPackets() {
+  const query = $('packet-filter').value.trim().toLowerCase()
+  return packets.filter(item => !query || [item.serviceUuid,item.characteristicUuid,item.hex,item.operation,item.summary,item.error].join(' ').toLowerCase().includes(query)).toReversed()
+}
+function renderPackets() {
+  $('packets').replaceChildren(table(['受信時刻','方向・操作','UUID','HEX / 長さ','解析・エラー'], filteredPackets().map(item => [
+    time(item.receivedAt),item.direction + ' · ' + item.operation,
+    el('code',[item.serviceUuid,item.characteristicUuid].filter(Boolean).join(' / ') || '—'),
+    el('code',item.hex ? item.hex + '  (' + item.byteLength + ' B)' : '—'),
+    [item.parseStatus,item.summary,item.error].filter(Boolean).join(' · ')
+  ]),'通信ログはありません。'))
+}
+function refresh() {
+  if (refreshHandle) return
+  refreshHandle = requestAnimationFrame(() => {
+    refreshHandle = null
+    configureStatus()
+    if (!$('live').hidden) { renderMetrics(); drawChart() }
+    if (!$('gatt').hidden) renderPackets()
+  })
+}
+function refreshHistory() {
+  const from = $('date-from').value, to = $('date-to').value
+  if (!from || !to) return
+  if (from > to) { $('history-info').textContent = '終了日には開始日以降を指定してください。'; $('history-results').replaceChildren(); return }
+  const candidate = services.some(service => qring.includes(service.uuid))
+  $('history-info').textContent = from + ' 〜 ' + to + ' · ' + (candidate ? 'QRing候補サービスを検出。独自履歴の互換性は未検証です。' :
+    state === 'connected' ? '確認できた標準サービスには、この画面で取得できる機器履歴がありません。' : 'デバイス接続と互換性の確認待ちです。')
+  const status = state === 'connected' && !candidate && services.length ? '非対応（確認済みサービス）' : '未検証'
+  $('history-results').replaceChildren(table(['測定項目','取得状況'],['心拍','活動（歩数・距離・消費カロリー）','SpO₂','HRV','睡眠'].map(name => [name,status]),''))
+}
+
+async function updateSessionList() {
+  const container = $('session-list')
+  if (!storageReady) {
+    container.replaceChildren(el('p','IndexedDBの準備ができていません。'))
+    $('clear').disabled = true
+    return
+  }
+  const items = await store.listSessions()
+  $('clear').disabled = !items.length || !!capture || closingCapture
+  container.replaceChildren()
+  if (!items.length) container.append(el('p','保存済みのセッションはありません。','hint'))
+  for (const session of items) {
+    const row = el('div',undefined,'session-row'), info = el('div'), actions = el('div',undefined,'actions')
+    const label = (session.source === 'demo' ? 'デモ' : '実機') + ' · ' + (session.deviceName || '名称未公開の機器')
+    const date = el('time',new Date(session.startedAt).toLocaleString('ja-JP') + (session.endedAt ? '' : ' · 終了時刻なし'))
+    date.dateTime = session.startedAt
+    info.append(el('strong',label),date)
+    const remove = button('削除', async () => {
+      if (session.id === capture?.id || closingCapture || !confirm('このセッションを削除しますか？')) return
+      try {
+        await store.deleteSession(session.id)
+        if (saved?.session.id === session.id) { saved = null; $('saved-detail').hidden = true }
+        await updateSessionList()
+      } catch (error) { reportError(error) }
+    })
+    remove.className = 'danger'
+    remove.disabled = session.id === capture?.id
+    actions.append(button('表示', () => openSession(session.id).catch(reportError)),remove)
+    row.append(info,actions)
+    container.append(row)
+  }
+}
+async function openSession(id) {
+  if (id === capture?.id) await flush()
+  const result = await store.loadSession(id)
+  if (!result.session) return
+  for (const key of ['readings','packets','events']) result[key].sort((a,b) => a.receivedAt.localeCompare(b.receivedAt))
+  saved = result
+  const {session, readings, packets:raw, events} = result
+  $('saved-name').textContent = (session.source === 'demo' ? 'デモ' : '実機') + ' · ' + (session.deviceName || '名称未公開の機器')
+  $('saved-summary').textContent = '測定 ' + readings.length + ' 件 · パケット ' + raw.length + ' 件 · イベント ' + events.length + ' 件'
+  $('saved-readings').replaceChildren(table(['受信時刻','項目','値','単位'],readings.slice(-100).toReversed().map(row => [
+    time(row.receivedAt),metricLabels[row.metric] ?? row.metric,row.value,row.unit
+  ]),'保存された測定値はありません。'))
+  if (readings.length > 100) $('saved-readings').append(el('p','最新100件を表示。ファイルには全件を出力します。','hint'))
+  $('saved-detail').hidden = false
+}
+async function clearSessions() {
+  if (capture || closingCapture || !confirm('保存した全セッションとデバイス情報を消去しますか？')) return
+  await store.clear()
+  saved = null
+  $('saved-detail').hidden = true
+  await updateSessionList()
+}
+function csvCell(value) {
+  let text = String(value ?? '')
+  if (typeof value === 'string' && /^\s*[=+@-]/.test(text)) text = "'" + text
+  return '"' + text.replaceAll('"','""') + '"'
+}
+function download(name, data, type) {
+  const url = URL.createObjectURL(new Blob([data],{type}))
+  const link = el('a')
+  link.href = url
+  link.download = name
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url),15_000)
+}
+function exportSession(format) {
+  if (!saved) return
+  const {session,readings} = saved
+  const name = 'ble-' + session.source + '-' + session.startedAt.replaceAll(':','-')
+  if (format === 'json') {
+    download(name+'.json',JSON.stringify({schemaVersion:1,...saved},null,2),'application/json')
+    return
+  }
+  const keys = ['sessionId','receivedAt','deviceTimestamp','metric','value','unit','source','protocol','parserVersion','quality','packetId']
+  const csv = [keys.join(','),...readings.map(row => keys.map(key => csvCell(row[key])).join(','))].join('\r\n')
+  download(name+'.csv','\uFEFF'+csv,'text/csv;charset=utf-8')
+}
+async function updateWake() {
+  if (!$('wake').checked) {
+    if (wakeLock) await wakeLock.release()
+  } else if (document.visibilityState === 'visible' && !wakeLock) {
+    try {
+      const lock = await navigator.wakeLock.request('screen')
+      wakeLock = lock
+      lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; diagnose() })
+      if (!$('wake').checked) await lock.release()
+    } catch (error) { $('wake').checked = false; reportError(error) }
+  }
+  diagnose()
+}
+async function copyPackets() {
+  try {
+    await navigator.clipboard.writeText(filteredPackets().map(item => [
+      item.receivedAt,item.direction,item.operation,item.serviceUuid,item.characteristicUuid,item.byteLength,item.hex,item.parseStatus,item.error
+    ].join('\t')).join('\n'))
+    notify('表示中の通信ログをコピーしました。')
+  } catch (error) { reportError(error) }
+}
+function deviceCall(fn) { return () => queueIO(fn) }
+function action(id, handler) { $(id).addEventListener('click',handler) }
+action('connect',chooseDevice)
+action('reconnect',reconnect)
+action('disconnect',disconnect)
+action('demo',startDemo)
+action('measure-heart',deviceCall(() => measure('heartRate')))
+action('measure-oxygen',deviceCall(() => measure('oxygen')))
+action('measure-stop',deviceCall(stopMeasurement))
+action('chart-heart',() => setChart('heartRate'))
+action('chart-oxygen',() => setChart('oxygen'))
+action('record',() => (capture ? stopCapture() : startCapture()).catch(reportError))
+action('read-all',deviceCall(async () => {
+  for (const item of allCharacteristics().filter(item => item.properties.read)) await readCharacteristic(item)
+}))
+action('subscribe-all',deviceCall(async () => {
+  for (const item of allCharacteristics().filter(canSubscribe)) await subscribe(item,'explorer')
+  renderServices(); configureStatus()
+}))
+action('unsubscribe-all',deviceCall(async () => {
+  for (const item of [...subscriptions.keys()]) if (await unsubscribe(item)) liveSubscription = liveSubscription.filter(active => active !== item)
+  renderServices(); configureStatus()
+}))
+action('clear',() => clearSessions().catch(reportError))
+action('copy',copyPackets)
+action('csv',() => exportSession('csv'))
+action('json',() => exportSession('json'))
+$('packet-filter').addEventListener('input',refresh)
+$('wake').addEventListener('change',() => updateWake().catch(reportError))
+$('history-form').addEventListener('submit',event => { event.preventDefault(); refreshHistory() })
+const localToday = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0,10)
+$('date-from').value = localToday
+$('date-to').value = localToday
+addEventListener('hashchange',selectTab)
+addEventListener('resize',refresh)
+document.addEventListener('visibilitychange',() => {
+  writeEvent(document.hidden ? 'page-hidden' : 'page-visible','visibilitychange')
+  if (document.hidden && capture) flush().catch(persistError)
+  else if ($('wake').checked) updateWake().catch(reportError)
+})
+setInterval(() => {
+  const monitored = demoMetric ? [demoMetric] : liveSubscription.length ? [liveMetric] : []
+  const last = monitored.length && values.get(monitored[0])?.receivedAt
+  const gap = !!last && Date.now() - Date.parse(last) > 5000
+  if (gap !== lastGap) {
+    writeEvent(gap ? 'data-gap' : 'data-gap-ended',gap ? '測定値の受信から5秒超' : '受信間隔の監視状態が復帰')
+    lastGap = gap
+  }
+  if (state !== 'idle' || capture) refresh()
+},1000)
+store.open().then(() => {
+  storageReady = true
+  if (!$('sessions').hidden) updateSessionList().catch(reportError)
+  diagnose(); refresh()
+}).catch(error => { notify('IndexedDB を開けません。'+' '+err(error),true); diagnose() })
+if (navigator.bluetooth?.getAvailability) {
+  const availability = value => { btAvailable = value ? '利用可能' : '利用不可'; diagnose() }
+  navigator.bluetooth.getAvailability().then(availability).catch(() => { btAvailable = '判定不可'; diagnose() })
+  navigator.bluetooth.addEventListener('availabilitychanged',event => availability(event.value))
+}
+selectTab()
+diagnose()
+configureStatus()
