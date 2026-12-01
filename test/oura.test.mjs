@@ -60,6 +60,7 @@ test('Oura lab registers a reset ring, saves and restores keys, and keeps creden
   let ringKey
   const storageKey = 'ble-wearable-lab:oura-key:test-ring'
   let allowSave = true
+  let allowHeartSubscription = true
   const writer = {properties:{write:true},async writeValueWithResponse(bytes) {
     const command = Buffer.from(bytes).toString('hex')
     written.push(command)
@@ -72,6 +73,12 @@ test('Oura lab registers a reset ring, saves and restores keys, and keeps creden
     }
     else if (command === '2f012b') transmit('2f102c102030405060708090a0b0c0d0e0f0')
     else if (command.startsWith('2f112d')) transmit('2f022e00')
+    else if (command === '2f022002') transmit('2f06210201110200')
+    else if (command === '2f03260202') {
+      transmit(allowHeartSubscription ? '2f03270200' : '2f03270201')
+      if (allowHeartSubscription) transmit('2f082802000200005903')
+    }
+    else if (command === '2f03260200') transmit('2f03270200')
     else if (command === '2f03220203' || command === '2f03220201') transmit('2f03230200')
     else if (command.startsWith('1009')) transmit('4606785634126c0d1100')
     else throw new Error('Unexpected command')
@@ -133,14 +140,25 @@ test('Oura lab registers a reset ring, saves and restores keys, and keeps creden
   assert.equal(get('oura-key').value,'')
   assert.equal(lab.authenticated,true)
   get('oura-duration').value = '30'
+  allowHeartSubscription = false
+  await assert.rejects(lab.startHeart(),/購読を受理しません/)
+  assert.equal(lab.trial.active,false)
+  assert.deepEqual(written.slice(-2),['2f03260200','2f03220201'])
+  allowHeartSubscription = true
   await lab.startHeart()
   try { transmit('2f082802000200005913') }
   finally { await lab.stopHeart('手動停止') }
   await lab.readTemperature()
   const report = lab.report()
   assert.equal(report.measurement.samples[0].bpm,70)
+  assert.equal(report.measurement.notificationCount,2)
+  assert.equal(report.measurement.samples.length,1)
+  assert.equal(report.measurement.featureStatus,'01 11 02 00')
+  assert.equal(report.measurement.subscribed,true)
   assert.equal(report.temperature[0].celsius,34.36)
-  assert.deepEqual(written.slice(-3),['2f03220203','2f03220201','10090000000020ffffffff'])
+  assert.deepEqual(written.slice(-6),[
+    '2f022002','2f03220203','2f03260202','2f03260200','2f03220201','10090000000020ffffffff'
+  ])
   assert.ok(!JSON.stringify(report).includes(ringKey))
   assert.deepEqual(Object.keys(report.packets).filter(tag=>['25','2F 2C','2F 2E'].includes(tag)),[])
 })

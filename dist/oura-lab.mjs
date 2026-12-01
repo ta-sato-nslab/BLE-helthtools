@@ -17,6 +17,7 @@ function downloadJson(name,data) {
 }
 
 const seconds = ms => (ms / 1000).toFixed(1) + ' 秒'
+const heartNotifications = trial => '心拍通知 ' + trial.notifications + '件（有効値 ' + trial.samples.length + '件）'
 function authRequired(frame) {
   return frame.subtag === 0x2f && frame.payload[1] === 1
 }
@@ -114,10 +115,10 @@ class OuraLab {
     byId('ibi').textContent = this.trial?.samples.at(-1)?.ibiMs ?? '—'
     const trial = this.trial
     if (trial) {
-      const sampleText = trial.samples.length + ' 件' + (trial.samples.length ? ' · 初回 ' + seconds(trial.samples[0].offsetMs) +
+      const sampleTiming = (trial.samples.length ? ' · 初回 ' + seconds(trial.samples[0].offsetMs) +
         ' · 最終 ' + seconds(trial.samples.at(-1).offsetMs) : '') + (trial.samples.length > 1 ? ' · 最長間隔 ' + seconds(trial.maxGap) : '')
       const duration = trial.endedAt == null ? performance.now() - trial.start : trial.endedAt
-      byId('heart-summary').textContent = trial.status + ' · 測定時間 ' + seconds(duration) + ' · ' + sampleText
+      byId('heart-summary').textContent = trial.status + ' · 測定時間 ' + seconds(duration) + ' · ' + heartNotifications(trial) + sampleTiming
     } else byId('heart-summary').textContent = 'リングを装着してから試験を開始します。'
     if (this.lastHistory) byId('temperature-summary').textContent = this.lastHistory.text
     else byId('temperature-summary').textContent = '保存済みイベントを最大32件ずつ読み、温度イベントを探します。'
@@ -230,7 +231,9 @@ class OuraLab {
         if (this.pending?.match(frame)) this.pending.resolve(frame)
       }
       const trial = this.trial
-      if (!trial?.active || trial.stopping) continue
+      if (!trial?.active || trial.stopping || !trial.subscriptionRequested) continue
+      if (frame.subtag !== 0x28 || frame.payload[1] !== 2) continue
+      trial.notifications++
       const sample = heartSample(frame)
       if (!sample) continue
       const offsetMs = performance.now() - trial.start
@@ -337,17 +340,42 @@ class OuraLab {
     } finally { key.fill(0) }
   }
 
+  heartRequest(command,subtag,timeout) {
+    return this.request(command,frame =>
+      (frame.subtag === subtag && frame.payload[1] === 2) || authRequired(frame),{timeout})
+  }
+
+  async prepareHeart(trial) {
+    const status = await this.heartRequest(commands.heartStatus,0x21,5000)
+    if (authRequired(status) || status.payload.length < 3) throw new Error('心拍機能の状態を取得できませんでした。')
+    trial.featureStatus = Array.from(status.payload.subarray(2,6),hexByte).join(' ')
+    this.event('心拍機能の状態応答 · ' + trial.featureStatus)
+    if (!trial.active || trial.stopping) return
+
+    trial.modeRequested = true
+    const mode = await this.heartRequest(commands.heartStart,0x23,5000)
+    if (authRequired(mode) || mode.payload[2] !== 0) throw new Error('リングが心拍測定の開始を受理しませんでした。')
+    if (!trial.active || trial.stopping) return
+
+    trial.start = performance.now()
+    trial.subscriptionRequested = true
+    const subscription = await this.heartRequest(commands.heartSubscribe,0x27,5000)
+    if (authRequired(subscription) || subscription.payload[2] !== 0) throw new Error('リングが心拍通知の購読を受理しませんでした。')
+    trial.subscribed = true
+    this.event('心拍通知の購読応答あり')
+  }
+
   async startHeart() {
     if (!this.authenticated || document.hidden) return
     const duration = Number(byId('duration').value)
     if (![30,60,120].includes(duration)) throw new Error('試験時間が不正です。')
-    const trial = {duration,start:performance.now(),samples:[],maxGap:0,active:true,stopping:false,status:'心拍を待機中'}
+    const trial = {duration,start:performance.now(),samples:[],notifications:0,maxGap:0,
+      active:true,stopping:false,status:'心拍通知を設定中'}
     this.trial = trial
+    this.render()
+    trial.preparing = this.prepareHeart(trial)
     try {
-      trial.startReply = this.request(commands.heartStart,frame =>
-        (frame.subtag === 0x23 && frame.payload[1] === 2) || authRequired(frame),{timeout:5000})
-      const reply = await trial.startReply
-      if (authRequired(reply) || reply.payload[2] !== 0) throw new Error('リングが心拍測定の開始を受理しませんでした。')
+      await trial.preparing
       if (!trial.active || trial.stopping) return
       trial.status = '測定中'
       this.event('心拍試験開始 · ' + duration + ' 秒')
@@ -370,17 +398,24 @@ class OuraLab {
     trial.endedAt = performance.now() - trial.start
     this.render()
     trial.stopPromise = (async () => {
-      let outcome = reason
-      try {
-        // Start and stop have the same response tag. Finish waiting for start before sending stop.
-        await trial.startReply?.catch(() => {})
-        if (!trial.active) return
-        const reply = await this.request(commands.heartStop,frame =>
-          (frame.subtag === 0x23 && frame.payload[1] === 2) || authRequired(frame),{timeout:3000})
-        if (authRequired(reply) || reply.payload[2] !== 0) throw new Error('復帰拒否')
-        outcome += ' · 自動モードへの復帰応答あり'
-      } catch { outcome += ' · 自動モードへの復帰未確認' }
-      if (trial.active) this.endHeart(outcome)
+      await trial.preparing?.catch(() => {})
+      if (!trial.active) return
+      const outcomes = [reason]
+      if (trial.subscriptionRequested) {
+        try {
+          const reply = await this.heartRequest(commands.heartUnsubscribe,0x27,3000)
+          if (authRequired(reply) || reply.payload[2] !== 0) throw new Error('購読解除拒否')
+          outcomes.push('購読解除応答あり')
+        } catch { outcomes.push('購読解除未確認') }
+      }
+      if (trial.active && trial.modeRequested) {
+        try {
+          const reply = await this.heartRequest(commands.heartStop,0x23,3000)
+          if (authRequired(reply) || reply.payload[2] !== 0) throw new Error('復帰拒否')
+          outcomes.push('自動モードへの復帰応答あり')
+        } catch { outcomes.push('自動モードへの復帰未確認') }
+      }
+      if (trial.active) this.endHeart(outcomes.join(' · '))
     })()
     await trial.stopPromise
   }
@@ -392,7 +427,7 @@ class OuraLab {
     trial.endedAt ??= performance.now() - trial.start
     trial.status = status
     this.message(status)
-    this.event(status + ' · 心拍 ' + trial.samples.length + '件')
+    this.event(status + ' · ' + heartNotifications(trial))
     this.render()
   }
 
@@ -423,7 +458,8 @@ class OuraLab {
   report() {
     const trial = this.trial
     const measurement = trial ? {targetSeconds:trial.duration,status:trial.status,durationMs:trial.endedAt,
-      maxGapMs:trial.samples.length > 1 ? trial.maxGap : null,samples:trial.samples} : null
+      maxGapMs:trial.samples.length > 1 ? trial.maxGap : null,samples:trial.samples,
+      notificationCount:trial.notifications,featureStatus:trial.featureStatus ?? null,subscribed:!!trial.subscribed} : null
     return {device:'Oura Ring',reportedAt:new Date().toISOString(),firmware:this.info,battery:this.battery,
       authenticated:this.authenticated,measurement,temperature:this.temperature,history:this.lastHistory,packets:this.packets,events:this.log}
   }
@@ -437,6 +473,10 @@ class OuraLab {
       measurement && '心拍 ' + measurement.status + ' / ' + samples.length + '件' +
         (samples.length ? ' / ' + seconds(samples[0].offsetMs) + '〜' + seconds(samples.at(-1).offsetMs) : '') +
         (measurement.maxGapMs != null ? ' / 最長間隔 ' + seconds(measurement.maxGapMs) : ''),
+      measurement && '心拍診断 · 購読 ' + (measurement.subscribed ? '応答あり' : '未確認') +
+        ' / 通知 ' + measurement.notificationCount + '件' +
+        ' / 有効値なしの通知 ' + (measurement.notificationCount - samples.length) + '件' +
+        (measurement.featureStatus ? ' / 機能状態 ' + measurement.featureStatus : ''),
       history?.text,
       Object.keys(packets).length && '受信タグ ' + Object.entries(packets).map(([tag,count]) => tag + '=' + count).join(', '),
       ...events.slice(-8).map(event => '- ' + event.message)]
