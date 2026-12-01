@@ -518,7 +518,7 @@ td code,.uuid {
     display:none;
   }
   .rail nav {
-    grid-template-columns:repeat(5,minmax(0,1fr));
+    grid-template-columns:repeat(3,minmax(0,1fr));
     gap:3px;
   }
   .rail nav a {
@@ -603,3 +603,15 @@ td code,.uuid {
 
 #suite-results td { white-space: nowrap; }
 #suite-results tr > :first-child { position: sticky; left: 0; background: var(--panel); }
+
+
+.device-controls {
+  border-top: 1px solid var(--line);
+  margin-top: 1rem;
+  padding-top: 1rem;
+}
+.device-controls h3 { margin: 0; }
+#docs .panel > h2 { margin-bottom: 0.65rem; }
+#docs .panel > p + p { margin-top: 0.65rem; }
+#docs code { overflow-wrap: anywhere; }
+#docs a { color: var(--green); }
