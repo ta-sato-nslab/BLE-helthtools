@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101716">
+<meta name="description" content="Android版 Chrome でウェアラブルのBLEデータを確認・記録する検証ツール">
+<title>BLE Wearable Lab（動作検証ツール）</title>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./app.mjs"></script>
+</head>
+<body>
+<div class="shell">
+<aside class="rail">
+  <a class="brand" href="#live"><span class="brand-mark" aria-hidden="true">∿</span><span>Wearable Lab<small>Bluetooth LE · Ver.2</small></span></a>
+  <nav aria-label="画面">
+    <a href="#live" data-tab="live"><span aria-hidden="true">∿</span>ライブ</a>
+    <a href="#oura" data-tab="oura"><span aria-hidden="true">◎</span>Oura検証</a>
+    <a href="#suite" data-tab="suite"><span aria-hidden="true">◉</span>一括検証</a>
+    <a href="#gatt" data-tab="gatt"><span aria-hidden="true">⌘</span>GATT</a>
+    <a href="#history" data-tab="history"><span aria-hidden="true">◷</span>機器履歴</a>
+    <a href="#docs" data-tab="docs"><span aria-hidden="true">≡</span>技術資料</a>
+    <a href="#sessions" data-tab="sessions"><span aria-hidden="true">▤</span>セッション</a>
+    <a href="./index.html"><span aria-hidden="true">←</span>メインアプリへ</a>
+  </nav>
+  <div class="rail-foot"><span class="dot"></span> 端末内に保存</div>
+</aside>
+<main>
+  <header class="top"><div><h1 id="page-title">ライブモニター</h1><p id="page-desc">ウェアラブルの測定値と受信パケットをリアルタイムで確認。</p></div><span class="status" id="link-status"><span class="dot"></span>未接続</span></header>
+  <div role="status" id="message" class="notice" hidden></div>
+  <section id="live" class="page">
+    <section class="panel connection" aria-labelledby="connection-title">
+      <div class="section-head"><div><h2 id="connection-title">デバイス接続</h2><p id="device-info">Android版Chromeで近くのデバイスを選択</p></div><div class="actions"><button id="demo" class="secondary">デモを開始</button><button id="connect" class="primary">デバイスを選択</button><button id="disconnect" hidden>切断</button><button id="reconnect" hidden>再接続</button></div></div>
+      <details><summary>接続モード・環境診断</summary>
+        <div class="settings"><label>接続モード<select id="mode"><option value="generic" selected>汎用 BLE</option><option value="standard">標準健康機器</option><option value="qring">QRing互換候補</option></select></label><label>追加サービス UUID<input id="extra" placeholder="例 0x180D、カンマ区切り" spellcheck="false"></label></div>
+        <p>初期設定は汎用 BLE です。追加 UUID はデバイスを選び直すと反映されます。Y27が見つからない場合は、QRingアプリ側の接続を解除してください。</p>
+        <div id="diagnostics" class="diagnostics"></div>
+      </details>
+    </section>
+    <div class="metrics" id="metrics"></div>
+    <section class="panel controls">
+      <div class="section-head">
+        <div><h2>計測と記録</h2><p id="capture-status">ログは停止中</p></div>
+        <div class="actions"><button id="record" class="primary">ログ開始</button></div>
+      </div>
+      <label class="check"><input type="checkbox" id="wake">画面消灯を防ぐ</label>
+      <section id="qring-controls" class="device-controls" hidden>
+        <div class="section-head">
+          <div><h3>Y27 / QRing</h3><p id="qring-status" aria-live="polite">電池応答で通信形式を確認します。</p></div>
+          <button id="qring-stop">測定を停止</button>
+        </div>
+        <div class="actions hint">
+          <button id="qring-live" class="secondary">リアルタイム心拍</button>
+          <button id="qring-repeat">心拍を3回測定</button>
+          <button id="qring-oxygen">SpO₂を測定</button>
+          <button id="qring-motion">加速度の生データを受信</button>
+          <button id="qring-battery">電池残量を確認</button>
+        </div>
+        <p class="hint">保存する場合は先に「ログ開始」を押します。加速度の生データはセッションのJSONに含まれます。</p>
+        <details>
+          <summary>スポット心拍の比較と結果コピー</summary>
+          <div class="actions hint"><button id="qring-start">通常測定</button><button id="qring-continue">Continueありで測定</button></div>
+          <div class="table-scroll" id="qring-results"></div>
+          <div class="actions hint"><button id="qring-copy" disabled>検証結果をコピー</button><p id="qring-copy-status" role="status"></p></div>
+          <div id="qring-copy-fallback" class="hint" hidden>
+            <label for="qring-copy-text">検証結果を選択してコピー</label>
+            <textarea id="qring-copy-text" rows="7" readonly></textarea>
+          </div>
+        </details>
+      </section>
+      <details id="standard-controls">
+        <summary>標準BLE機器の測定</summary>
+        <div class="actions hint"><button id="measure-heart">心拍を購読</button><button id="measure-oxygen">SpO₂を購読</button><button id="measure-stop" disabled>購読停止</button></div>
+      </details>
+    </section>
+    <section class="panel graph">
+      <div class="section-head"><div><h2>測定トレンド</h2><p id="chart-context">直近60秒の受信値</p></div><div class="segmented" aria-label="グラフの項目"><button id="chart-heart" aria-pressed="true">心拍</button><button id="chart-oxygen" aria-pressed="false">SpO₂</button></div></div>
+      <div class="plot"><canvas id="chart" role="img" aria-label="測定値の推移"></canvas><div class="plot-empty" id="plot-empty">測定値を待機中</div></div>
+      <div class="stats" id="stats"></div>
+    </section>
+  </section>
+  <section id="oura" class="page" hidden>
+    <section class="panel" aria-labelledby="oura-link-heading">
+      <div class="section-head">
+        <div><h2 id="oura-link-heading">Gen3のBLE接続</h2><p id="oura-device">未接続</p></div>
+        <div class="actions"><button id="oura-connect" class="primary">リングを選択</button><button id="oura-disconnect" disabled>切断</button></div>
+      </div>
+      <label class="check"><input type="checkbox" id="oura-all">一覧に出ないときは、すべてのBLE機器を表示</label>
+      <p class="hint">Android版Chromeで開き、公式Ouraアプリの接続を切ってから試します。リセット前のペア設定がAndroidに残っている場合は削除してください。Chromeでリングを選び、OSのペア設定が出たら対象を確認して承認します。</p>
+      <div class="actions hint">
+        <button id="oura-firmware" disabled>機器情報を取得</button>
+        <button id="oura-battery" disabled>電池残量を取得</button>
+      </div>
+      <div id="oura-status" role="status" class="hint"></div>
+    </section>
+    <section class="panel" aria-labelledby="oura-auth-heading">
+      <div class="section-head"><div><h2 id="oura-auth-heading">リングのアプリ認証</h2><p id="oura-auth-state">未認証</p></div></div>
+      <div class="settings oura-key-settings">
+        <label>既存の認証キー<input id="oura-key" type="password" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="16バイトのHEX（32桁）" disabled></label>
+        <button id="oura-auth" disabled>認証する</button>
+        <button id="oura-saved-auth" disabled>保存済みキーで認証</button>
+      </div>
+      <label class="check"><input id="oura-remember" type="checkbox" checked>認証に成功したキーをこのブラウザーに保存する</label>
+      <details>
+        <summary>ファクトリーリセット後の初回登録</summary>
+        <p class="hint">公式Ouraアプリで再セットアップする前に、ここから登録します。ブラウザーが16バイトのキーを生成し、リングに登録します。</p>
+        <label class="check"><input id="oura-reset-confirm" type="checkbox">接続中のリングはファクトリーリセット済みで、再セットアップしていません</label>
+        <div class="actions hint"><button id="oura-register" class="secondary" disabled>初回キーを登録して認証</button></div>
+      </details>
+      <p id="oura-key-status" class="hint" role="status">リングを選ぶと保存済みキーを確認できます。</p>
+      <div class="actions hint">
+        <button id="oura-key-export" disabled>キーバックアップを保存</button>
+        <button id="oura-key-import" disabled>キーバックアップを読み込む</button>
+        <input id="oura-key-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <p class="hint">キーはこのブラウザーのローカルストレージに保存されます。バックアップJSONにはキーが平文で入ります。検証結果のコピーやJSONには含まれません。</p>
+    </section>
+    <div class="metrics oura-metrics">
+      <div class="metric"><h2>心拍（BPM）</h2><strong id="oura-bpm">—</strong></div>
+      <div class="metric"><h2>心拍間隔（ms）</h2><strong id="oura-ibi">—</strong></div>
+      <div class="metric"><h2>電池残量</h2><strong id="oura-battery-value">—</strong></div>
+    </div>
+    <section class="panel" aria-labelledby="oura-heart-heading">
+      <div class="section-head"><div><h2 id="oura-heart-heading">リアルタイム心拍</h2><p id="oura-heart-summary">リングを装着してから試験を開始します。</p></div></div>
+      <div class="settings">
+        <label>試験時間<select id="oura-duration"><option value="30" selected>30秒</option><option value="60">60秒</option><option value="120">120秒</option></select></label>
+        <button id="oura-start" class="primary" disabled>心拍試験を開始</button><button id="oura-stop" disabled>停止</button>
+      </div>
+      <p>リング側の心拍通知を購読し、受信した通知の件数と、有効な心拍値の件数・受信間隔を記録します。</p>
+    </section>
+    <section class="panel" aria-labelledby="oura-temperature-heading">
+      <div class="section-head">
+        <div><h2 id="oura-temperature-heading">皮膚温の履歴</h2><p id="oura-temperature-summary">保存済みイベントを最大32件ずつ読み、温度イベントを探します。</p></div>
+        <button id="oura-temperature" disabled>履歴を読む</button>
+      </div>
+      <ul id="oura-temperature-values"></ul>
+    </section>
+    <section class="panel" aria-labelledby="oura-logs-heading">
+      <div class="section-head"><h2 id="oura-logs-heading">検証結果</h2><div class="actions"><button id="oura-copy" disabled>結果をコピー</button><button id="oura-json" disabled>JSON出力</button></div></div>
+      <p id="oura-copy-status" role="status"></p>
+      <div id="oura-fallback" class="hint" hidden><label for="oura-copy-text">選択してコピー</label><textarea id="oura-copy-text" rows="8" readonly></textarea></div>
+      <ol id="oura-events" class="oura-events"></ol>
+    </section>
+    <section class="panel">
+      <h2>検証仕様</h2>
+      <p>公開解析に基づくOura独自GATTサービス <code>98ed0001-a541-11e4-b6a0-0002a5d5c51b</code> を使用します。OSのペア設定とリングのアプリ認証は別の段階です。認証と長時間の継続は、このサイトで実機確認待ちです。</p>
+      <p class="hint">皮膚温は保存済みイベントの試験です。短時間で現在の皮膚温を取得できる経路は未確認です。</p>
+      <ul>
+        <li><a href="https://docs.google.com/document/d/1Fro6KUMl_VKy6SGbN5aO61BtBD7I3FrmAys8MND2Xz4" target="_blank" rel="noopener noreferrer">Oura Ring Gen3の調査資料</a></li>
+        <li><a href="https://github.com/Th0rgal/open_oura/tree/e57c43ce5fe0cf9a646afa790bda3731be767507" target="_blank" rel="noopener noreferrer">open_ouraの公開実装</a> / <a href="./open-oura-license.txt">ライセンス</a></li>
+      </ul>
+    </section>
+  </section>
+  <section id="gatt" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>サービスと特性</h2><p id="gatt-info">接続すると許可済みのGATTサービスが表示されます。</p></div><div class="actions"><button id="read-all">一括読取</button><button id="subscribe-all">一括購読</button><button id="unsubscribe-all">一括解除</button></div></div><div id="services"></div><p class="hint">一覧にないサービスは、追加 UUID を指定して選び直してください。標準仕様で解釈できない応答は HEX で保持します。</p></section>
+    <section class="panel"><div class="section-head"><div><h2>通信ログ</h2><p>最新300件を表示</p></div><div class="actions"><input id="packet-filter" aria-label="通信ログのフィルター" placeholder="UUID・操作・HEXで絞り込み"><button id="copy">表示分をコピー</button></div></div><div class="table-scroll" id="packets"></div></section>
+  </section>
+  <section id="suite" class="page" hidden>
+    <section class="panel">
+      <div class="section-head">
+        <div><h2>QRing互換性の検証</h2><p id="suite-status" role="status">ライブ画面からY27に接続してください。</p></div>
+        <div class="actions"><button id="suite-start" class="primary" disabled>基本8項目を検証</button><button id="suite-sensors" class="secondary" disabled>体表温・加速度を検証</button><button id="suite-stop" disabled>中止</button><button id="suite-copy" disabled>結果をコピー</button></div>
+      </div>
+      <p class="hint">基本8項目は約6分、体表温・加速度は約1分です。画面を表示したままにしてください。加速度試験では画面の指示に合わせ、静止してからパッチをゆっくり傾けます。</p>
+      <p id="suite-services" class="hint"></p>
+      <div id="suite-results" class="table-scroll"></div>
+      <p id="suite-copy-status" role="status"></p>
+      <div id="suite-fallback" class="hint" hidden><label for="suite-text">結果を選択してコピー</label><textarea id="suite-text" rows="8" readonly></textarea></div>
+    </section>
+  </section>
+  <section id="history" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>デバイス内の履歴</h2><p>日付範囲を指定して、履歴取得の対応状況を確認。</p></div></div>
+      <form id="history-form" class="settings"><label>開始日<input type="date" id="date-from" required></label><label>終了日<input type="date" id="date-to" required></label><button type="submit" class="secondary">対応状況を確認</button></form>
+      <p id="history-info">Y27の当日の心拍履歴は応答を確認済みです。応答形式の解析は未実装です。</p><div id="history-results" class="table-scroll"></div>
+    </section>
+  </section>
+  <article id="docs" class="page" hidden>
+    <section class="panel">
+      <h2>対象機器と実機確認</h2>
+      <p>Yawell AI Health WatchPad Y27。確認機はハードウェア <code>Y27_V1.0</code>、ファームウェア <code>Y27_1.00.25_260707</code>。Android版Chromeで接続しました。</p>
+      <div class="table-scroll">
+        <table aria-label="Y27の実機確認結果">
+          <thead><tr><th scope="col">機能</th><th scope="col">確認結果</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">電池</th><td>残量（%）と充電フラグを取得。</td></tr>
+            <tr><th scope="row">リアルタイム心拍</th><td>種別06。開始11.1〜59.1秒に49件。最長受信間隔1.1秒。サイトが60秒で試験を終了。長時間の継続は未検証。</td></tr>
+            <tr><th scope="row">スポット心拍</th><td>約26秒で最初のBPM、約30秒で最終通知。反復3回で各10件、試行間の欠測は32.3〜32.6秒。</td></tr>
+            <tr><th scope="row">SpO₂</th><td>スポット測定で97〜98%の応答を取得。測定精度の評価は実施していません。</td></tr>
+            <tr><th scope="row">加速度</th><td><code>A1 03</code> を約1秒間隔で24件受信。受信時刻と生バイトを保存。軸の割り当てや単位への変換は保留。</td></tr>
+            <tr><th scope="row">皮膚温</th><td>説明書にセンサーの記載あり。標準BLE温度特性は未検出。20秒の受動監視で <code>73 05</code> は未受信。</td></tr>
+            <tr><th scope="row">心拍履歴</th><td>当日分に24フレームの応答。内容は未解析。Big Dataサービスは検出済み。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>BLE接続とパケット</h2>
+      <p>初期設定は汎用 BLE です。デバイス選択で標準サービスと既知のQRingサービスへのアクセスを要求します。独自UUIDを追加するときは再選択が必要です。</p>
+      <div class="table-scroll">
+        <table aria-label="GATTサービスと特性">
+          <thead><tr><th scope="col">用途</th><th scope="col">UUID</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">QRing通信サービス</th><td><code>6e40fff0-b5a3-f393-e0a9-e50e24dcca9e</code></td></tr>
+            <tr><th scope="row">書き込み</th><td><code>6e400002-b5a3-f393-e0a9-e50e24dcca9e</code></td></tr>
+            <tr><th scope="row">通知</th><td><code>6e400003-b5a3-f393-e0a9-e50e24dcca9e</code></td></tr>
+            <tr><th scope="row">Big Dataサービス</th><td><code>de5bf728-d711-4e47-af26-65e3012a5dc7</code></td></tr>
+            <tr><th scope="row">機器情報</th><td><code>180A</code>。<code>2A26</code> はファームウェア、<code>2A27</code> はハードウェア、<code>2A23</code> はSystem ID。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">以下は16バイトコマンドの先頭です。未使用部分をゼロで埋め、末尾に先頭15バイトの和の下位8ビットを入れます。</p>
+      <div class="table-scroll">
+        <table aria-label="QRingコマンド">
+          <thead><tr><th scope="col">用途</th><th scope="col">送信先頭</th><th scope="col">応答・検証メモ</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">電池確認</th><td><code>03</code></td><td><code>03</code> に続く残量・充電フラグを読む。</td></tr>
+            <tr><th scope="row">リアルタイム心拍</th><td><code>69 06 01</code> / <code>6A 06</code></td><td><code>69 06</code> の後にエラーコードとBPM。値0は測定待ち。</td></tr>
+            <tr><th scope="row">通常心拍</th><td><code>69 01 01</code> / <code>6A 01</code></td><td><code>69 01</code> の通知。<code>69 01 03</code>（Continue）では有効区間が後ろにずれ、長さは約4.5秒のまま。</td></tr>
+            <tr><th scope="row">心拍ポーリング</th><td><code>1E 03</code> / <code>1E 33</code></td><td>検証したY27から <code>1E</code> 応答は観測されなかった。</td></tr>
+            <tr><th scope="row">SpO₂</th><td><code>69 03 01</code> / <code>6A 03</code></td><td><code>69 03</code> の後にエラーコードと値（%）。</td></tr>
+            <tr><th scope="row">加速度の生データ</th><td><code>A1 04 04</code> / <code>A1 02</code></td><td><code>A1 03</code> は加速度候補。併せて観測した <code>A1 01</code> と <code>A1 02</code> も生ログに保存。</td></tr>
+            <tr><th scope="row">当日の心拍履歴</th><td><code>15</code> に日付を付加</td><td><code>15 00</code> 〜 <code>15 17</code> を受信。形式・タイムゾーンは検証途上。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>記録と出力</h2>
+      <p>「ログ開始」を押した後のデータをブラウザー内に保存します。CSVは解釈済みの測定値、JSONは測定値に加えて送受信時刻・UUID・HEX・生バイト・イベントを含みます。加速度はJSONの受信パケットから取り出せます。</p>
+      <p>リアルタイム心拍と加速度の受信は「測定を停止」まで実行します。切断や画面非表示で中断され、バックグラウンド計測は未検証です。機器情報と異なり、ログの時刻は受信側ブラウザーの時刻です。</p>
+    </section>
+    <section class="panel">
+      <h2>参照資料</h2>
+      <ul>
+        <li><a href="https://fccid.io/2BSEJ-Y27/User-Manual/User-manual-9447930" target="_blank" rel="noopener noreferrer">Y27の取扱説明書（FCC提出資料）</a></li>
+        <li><a href="https://colmi.puxtril.com/commands/" target="_blank" rel="noopener noreferrer">COLMI BLE APIのコマンド資料</a></li>
+        <li><a href="https://github.com/aimindseye/colmi-r02-firmware" target="_blank" rel="noopener noreferrer">COLMI R02の生データ通信の調査</a></li>
+      </ul>
+    </section>
+  </article>
+  <section id="sessions" class="page" hidden>
+    <section class="panel"><div class="section-head"><div><h2>保存済みセッション</h2><p>実機とデモの記録を再表示・出力できます。</p></div><button id="clear" class="danger">全消去</button></div><div id="session-list"></div></section>
+    <section class="panel" id="saved-detail" hidden><div class="section-head"><div><h2 id="saved-name">保存ログ</h2><p id="saved-summary"></p></div><div class="actions"><button id="csv">CSV</button><button id="json" class="secondary">JSON</button></div></div><div class="table-scroll" id="saved-readings"></div></section>
+  </section>
+</main>
+</div>
+</body>
+</html>
