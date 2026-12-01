@@ -42,6 +42,11 @@
       <div class="actions hint"><button id="qring-repeat">心拍を3回自動測定</button><button id="qring-oxygen">SpO₂を試す</button></div>
       <p class="hint">1回につき最大60秒。Continueは開始25秒後に1回送信します。自動測定は、心拍取得後に通知が4秒途切れるか60秒経過すると停止し、2秒後に次の測定を始めます。比較中は画面を表示したままにしてください。</p>
       <div class="table-scroll" id="qring-results"></div>
+      <div class="actions hint"><button id="qring-copy" disabled>検証結果をコピー</button><p id="qring-copy-status" role="status"></p></div>
+      <div id="qring-copy-fallback" class="hint" hidden>
+        <label for="qring-copy-text">検証結果を選択してコピー</label>
+        <textarea id="qring-copy-text" rows="7" readonly></textarea>
+      </div>
     </section>
     <section class="panel graph">
       <div class="section-head"><div><h2>測定トレンド</h2><p id="chart-context">直近60秒の受信値</p></div><div class="segmented" aria-label="グラフの項目"><button id="chart-heart" aria-pressed="true">心拍</button><button id="chart-oxygen" aria-pressed="false">SpO₂</button></div></div>

@@ -587,3 +587,16 @@ td code,.uuid {
   z-index: 1;
   background: var(--panel);
 }
+
+#qring-copy-text {
+  display: block;
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.65rem;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+  font: inherit;
+  resize: vertical;
+}
