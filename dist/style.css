@@ -518,7 +518,7 @@ td code,.uuid {
     display:none;
   }
   .rail nav {
-    grid-template-columns:repeat(4,minmax(0,1fr));
+    grid-template-columns:repeat(5,minmax(0,1fr));
     gap:3px;
   }
   .rail nav a {
@@ -588,7 +588,7 @@ td code,.uuid {
   background: var(--panel);
 }
 
-#qring-copy-text {
+#qring-copy-text, #suite-text {
   display: block;
   width: 100%;
   margin-top: 0.5rem;
@@ -600,3 +600,6 @@ td code,.uuid {
   font: inherit;
   resize: vertical;
 }
+
+#suite-results td { white-space: nowrap; }
+#suite-results tr > :first-child { position: sticky; left: 0; background: var(--panel); }

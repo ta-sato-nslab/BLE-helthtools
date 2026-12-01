@@ -15,6 +15,7 @@
   <a class="brand" href="#live"><span class="brand-mark" aria-hidden="true">∿</span><span>Wearable Lab<small>Bluetooth LE</small></span></a>
   <nav aria-label="画面">
     <a href="#live" data-tab="live"><span aria-hidden="true">∿</span>ライブ</a>
+    <a href="#suite" data-tab="suite"><span aria-hidden="true">◉</span>一括検証</a>
     <a href="#gatt" data-tab="gatt"><span aria-hidden="true">⌘</span>GATT</a>
     <a href="#history" data-tab="history"><span aria-hidden="true">◷</span>機器履歴</a>
     <a href="#sessions" data-tab="sessions"><span aria-hidden="true">▤</span>セッション</a>
@@ -58,6 +59,19 @@
   <section id="gatt" class="page" hidden>
     <section class="panel"><div class="section-head"><div><h2>サービスと特性</h2><p id="gatt-info">接続すると許可済みのGATTサービスが表示されます。</p></div><div class="actions"><button id="read-all">一括読取</button><button id="subscribe-all">一括購読</button><button id="unsubscribe-all">一括解除</button></div></div><div id="services"></div><p class="hint">一覧にないサービスは、追加 UUID を指定して選び直してください。標準仕様で解釈できない応答は HEX で保持します。</p></section>
     <section class="panel"><div class="section-head"><div><h2>通信ログ</h2><p>最新300件を表示</p></div><div class="actions"><input id="packet-filter" aria-label="通信ログのフィルター" placeholder="UUID・操作・HEXで絞り込み"><button id="copy">表示分をコピー</button></div></div><div class="table-scroll" id="packets"></div></section>
+  </section>
+  <section id="suite" class="page" hidden>
+    <section class="panel">
+      <div class="section-head">
+        <div><h2>QRing互換性の検証</h2><p id="suite-status" role="status">ライブ画面からY27に接続してください。</p></div>
+        <div class="actions"><button id="suite-start" class="primary" disabled>すべて検証</button><button id="suite-stop" disabled>中止</button><button id="suite-copy" disabled>結果をコピー</button></div>
+      </div>
+      <p class="hint">約6分。装着したまま画面を表示してください。心拍とSpO₂は順に測定します。別のアプリへ切り替えると中止します。</p>
+      <p id="suite-services" class="hint"></p>
+      <div id="suite-results" class="table-scroll"></div>
+      <p id="suite-copy-status" role="status"></p>
+      <div id="suite-fallback" class="hint" hidden><label for="suite-text">結果を選択してコピー</label><textarea id="suite-text" rows="8" readonly></textarea></div>
+    </section>
   </section>
   <section id="history" class="page" hidden>
     <section class="panel"><div class="section-head"><div><h2>デバイス内の履歴</h2><p>日付範囲を指定して、履歴取得の対応状況を確認。</p></div></div>

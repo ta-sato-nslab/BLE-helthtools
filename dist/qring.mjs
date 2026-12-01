@@ -10,25 +10,37 @@ const commands = {
   heartContinue: [0x69, 0x01, 0x03],
   heartStop: [0x6a, 0x01],
   oxygenStart: [0x69, 0x03, 0x01],
-  oxygenStop: [0x6a, 0x03]
+  oxygenStop: [0x6a, 0x03],
+  pollStart: [0x69, 0x01, 0x00],
+  heartPoll: [0x1e, 0x03],
+  heartPollAscii: [0x1e, 0x33],
+  streamStart: [0x69, 0x06, 0x01],
+  streamStop: [0x6a, 0x06],
+  heartHistory: [0x15]
 }
 
 function checksum(bytes) {
   return bytes.subarray(0, 15).reduce((sum, byte) => (sum + byte) & 0xff, 0)
 }
 
-export function qringRequest(command) {
+export function qringRequest(command,date = new Date()) {
   if (!Object.hasOwn(commands, command)) throw new TypeError('Unknown QRing command')
   const bytes = new Uint8Array(16)
   bytes.set(commands[command])
+  if (command === 'heartHistory') {
+    const localDay = Date.UTC(date.getFullYear(),date.getMonth(),date.getDate()) / 1000
+    new DataView(bytes.buffer).setUint32(1,localDay,true)
+  }
   bytes[15] = checksum(bytes)
   return bytes
 }
 
 export function parseQringReply(view, mode) {
   const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
-  const kind = {heart:1, oxygen:3}[mode]
-  const expected = mode === 'battery' ? 0x03 : kind ? 0x69 : null
+  if (mode === 'poll' && bytes[0] === 0x69 && bytes[1] === 1) return parseQringReply(view,'heart')
+  if (mode === 'stream' && bytes[0] === 0x1e) return parseQringReply(view,'poll')
+  const kind = {heart:1, oxygen:3, stream:6}[mode]
+  const expected = ({battery:0x03,poll:0x1e,history:0x15})[mode] ?? (kind ? 0x69 : null)
   const result = (status, summary, readings = []) => ({status, summary, readings})
   if (bytes[0] !== expected || (kind && bytes[1] !== kind)) {
     return result('raw', 'QRing 通知')
@@ -42,6 +54,12 @@ export function parseQringReply(view, mode) {
       {metric:'battery', value:bytes[1], unit:'%'},
       {metric:'batteryStatus', value:bytes[2] ? '充電中' : '充電中ではない', unit:''}
     ])
+  }
+  if (mode === 'history') return result('reply','心拍履歴の応答フレーム')
+  if (mode === 'poll') {
+    const value = bytes[1]
+    return value > 0 ? result('ok','QRing ポーリング心拍 ' + value + ' bpm',[{metric:'heartRate',value,unit:'bpm'}])
+      : result('pending','QRing ポーリング有効値待ち')
   }
   if (bytes[2] !== 0) return result('error', 'QRing 測定エラー ' + bytes[2])
   if (bytes[3] === 0) return result('pending', 'QRing 有効値待ち')
