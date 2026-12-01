@@ -67,3 +67,37 @@ test('interruption prevents extra commands and still attempts to stop measuremen
   assert.deepEqual(sent,['heartStart','heartStop'])
   assert.equal(row.status,'中断')
 })
+
+test('sensor probes retain temperature candidate and reject invalid acceleration frames', () => {
+  assert.equal(parseQringReply(frame(0x73,5,77),'temperatureEvent').status,'reply')
+  assert.equal(parseQringReply(frame(0x73,1),'temperatureEvent').status,'raw')
+  assert.deepEqual(Array.from(qringRequest('motionStart').slice(0,3)),[0xa1,0x04,0x04])
+  const motion = frame(0xa1,0x03,1,2,3,4,5,6)
+  assert.equal(parseQringReply(motion,'motion').payload,'01 02 03 04 05 06')
+  assert.equal(parseQringReply(frame(0xa1,0x01),'motion').status,'raw')
+  motion.setUint8(15,0)
+  assert.equal(parseQringReply(motion,'motion').status,'invalid')
+})
+
+test('motion trial keeps rest and movement counts separate and sends stop', async () => {
+  let elapsed = 0, receiver, moving = false
+  const row = {...resultRow(),motion:{rest:{count:0,changes:0},motion:{count:0,changes:0}}}
+  const sent = []
+  await runSuiteTrial({mode:'motion',start:'motionStart',stop:'motionStop',duration:24_000,motionAt:12_000},row,{
+    signal:new AbortController().signal,clock:() => elapsed,send:async cmd => {sent.push(cmd)},
+    listen:fn => {receiver = fn; return () => {receiver = null}},
+    wait:async ms => {
+      for (let n = 1; n <= 2; n++) {
+        elapsed += 1000
+        receiver({status:'reply',payload:moving ? String(n) : '0'},'A1 03')
+      }
+      elapsed += ms - 2000
+    },
+    onUpdate() { moving = row.phase === 'motion' }
+  })
+  assert.deepEqual(sent,['motionStart','motionStop'])
+  assert.equal(row.motion.rest.changes,0)
+  assert.equal(row.motion.motion.changes,1)
+  assert.equal(row.responses,4)
+  assert.equal(row.status,'加速度候補あり・軸未確定')
+})

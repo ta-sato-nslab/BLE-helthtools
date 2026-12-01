@@ -16,7 +16,9 @@ const commands = {
   heartPollAscii: [0x1e, 0x33],
   streamStart: [0x69, 0x06, 0x01],
   streamStop: [0x6a, 0x06],
-  heartHistory: [0x15]
+  heartHistory: [0x15],
+  motionStart: [0xa1,0x04,0x04],
+  motionStop: [0xa1,0x02]
 }
 
 function checksum(bytes) {
@@ -37,6 +39,16 @@ export function qringRequest(command,date = new Date()) {
 
 export function parseQringReply(view, mode) {
   const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  if (mode === 'temperatureEvent' && bytes[0] === 0x73 && bytes[1] === 0x05) {
+    return {status:'reply',summary:'温度イベント候補（値の形式未確認）',readings:[]}
+  }
+  if (mode === 'motion' && bytes[0] === 0xa1 && bytes[1] === 0x03) {
+    if (bytes.length !== 16 || bytes[15] !== checksum(bytes)) {
+      return {status:'invalid',summary:'加速度候補の長さまたはチェックサムが不一致',readings:[]}
+    }
+    const payload = Array.from(bytes.subarray(2,8),value => value.toString(16).padStart(2,'0')).join(' ')
+    return {status:'reply',summary:'加速度候補（6バイト生データ）',payload,readings:[]}
+  }
   if (mode === 'poll' && bytes[0] === 0x69 && bytes[1] === 1) return parseQringReply(view,'heart')
   if (mode === 'stream' && bytes[0] === 0x1e) return parseQringReply(view,'poll')
   const kind = {heart:1, oxygen:3, stream:6}[mode]

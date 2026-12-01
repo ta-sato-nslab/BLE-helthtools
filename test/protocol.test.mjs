@@ -63,3 +63,11 @@ test('unknown characteristic is raw; invalid UUID and non-DataView are invalid',
   assert.equal(parsePacket('xxyz', '2a37', dv(0, 1)).status, 'invalid');
   assert.equal(parsePacket('180d', '2a37', new Uint8Array([0, 1])).status, 'invalid');
 });
+
+test('standard temperature decodes Environmental Sensing and Health Thermometer formats', () => {
+  assert.equal(parsePacket('181a','2a6e',new DataView(Uint8Array.of(0xac,0x0d).buffer)).readings[0].value,35)
+  const reading = parsePacket('1809','2a1c',new DataView(Uint8Array.of(0,0xad,0x01,0,0xff).buffer)).readings[0]
+  assert.equal(reading.unit,'°C')
+  assert.ok(Math.abs(reading.value - 42.9) < 0.001)
+  assert.equal(parsePacket('1809','2a1e',new DataView(Uint8Array.of(0,0xff,0xff,0x7f,0).buffer)).status,'pending')
+})

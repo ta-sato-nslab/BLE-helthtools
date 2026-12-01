@@ -2,16 +2,16 @@ import { parsePacket, uuid } from './protocol.mjs'
 import { SessionStore } from './storage.mjs'
 import { QRING_SERVICE, QRING_WRITE, QRING_NOTIFY, parseQringReply, qringRequest, recordHeartNotification } from './qring.mjs'
 
-import { runSuiteTrial, suiteTrials } from './qring-suite.mjs'
+import { runSuiteTrial, suiteTrials, sensorTrials } from './qring-suite.mjs'
 
 const $ = id => document.getElementById(id)
-const standard = [0x180d, 0x180f, 0x180a, 0x1822, 0x1809, 0x1814, 0x1816].map(value => uuid(value))
+const standard = [0x180d, 0x180f, 0x180a, 0x1822, 0x1809, 0x1814, 0x1816, 0x181a].map(value => uuid(value))
 const qring = [QRING_SERVICE, 'de5bf728-d711-4e47-af26-65e3012a5dc7']
-const names = new Map([...standard.map((id, index) => [id, ['Heart Rate', 'Battery', 'Device Information', 'Pulse Oximeter', 'Health Thermometer', 'Running Speed and Cadence', 'Cycling Speed and Cadence'][index]]), [qring[0], 'QRing候補 通信'], [qring[1], 'QRing候補 Big Data']])
-const metricLabels = {heartRate:'心拍数', oxygen:'血中酸素 SpO₂', rrInterval:'RR間隔', battery:'バッテリー', manufacturer:'メーカー', model:'型番', firmware:'FW', batteryStatus:'充電状態', pulseRate:'脈拍', energyExpended:'消費エネルギー'}
+const names = new Map([...standard.map((id, index) => [id, ['Heart Rate', 'Battery', 'Device Information', 'Pulse Oximeter', 'Health Thermometer', 'Running Speed and Cadence', 'Cycling Speed and Cadence', 'Environmental Sensing'][index]]), [qring[0], 'QRing候補 通信'], [qring[1], 'QRing候補 Big Data']])
+const metricLabels = {heartRate:'心拍数', oxygen:'血中酸素 SpO₂', rrInterval:'RR間隔', battery:'バッテリー', manufacturer:'メーカー', model:'型番', firmware:'FW', batteryStatus:'充電状態', pulseRate:'脈拍', energyExpended:'消費エネルギー', temperature:'温度'}
 const tabs = {
   live: ['ライブモニター','ウェアラブルの測定値と受信パケットをリアルタイムで確認。'],
-  suite: ['一括検証','心拍の候補方式、SpO₂、電池、心拍履歴の応答をまとめて確認。'],
+  suite: ['一括検証','心拍・SpO₂の一括試験と、体表温・加速度の取得可否を確認。'],
   gatt: ['GATT Explorer','許可されたサービスを探索し、読み取りと通知を確認。'],
   history: ['機器履歴','機器に保存されたデータの取得可否を確認。'],
   sessions: ['セッション','端末に保存したログの確認とエクスポート。']
@@ -110,6 +110,7 @@ function configureStatus() {
   $('qring-repeat').disabled = $('qring-start').disabled
   $('qring-stop').disabled = busy || (!qringHeart && !qringRepeat)
   $('suite-start').disabled = !qringConnected || busy || !!suiteRun || !!qringHeart || !!qringRepeat || !!qringProbe
+  $('suite-sensors').disabled = state !== 'connected' || busy || !!suiteRun || !!qringHeart || !!qringRepeat || !!qringProbe
   $('suite-stop').disabled = !suiteRun || suiteRun.controller.signal.aborted
   $('suite-copy').disabled = !suiteReport
   if (!suiteReport) $('suite-status').textContent = qringConnected ? '検証を開始できます。'
@@ -719,7 +720,14 @@ function acceptPacket(item, view, kind) {
   for (const reading of result.readings) {
     acceptReading(reading,packet,vendor ? 'qring-r02-experimental' : 'standard-gatt')
   }
-  if (vendor && suiteRun?.receive) suiteRun.receive(result,hex.split(' ').slice(0,2).join(' '))
+  if (suiteRun?.receive && vendor && suiteRun.mode !== 'standardTemperature') {
+    suiteRun.receive(result,hex.split(' ').slice(0,2).join(' '))
+  }
+  if (suiteRun?.receive && suiteRun.mode === 'standardTemperature' && suiteRun.temperature?.includes(item)) {
+    const reading = result.readings[0]
+    const normalized = reading?.unit === '°F' ? {...result,readings:[{...reading,value:(reading.value - 32) / 1.8,unit:'°C'}]} : result
+    suiteRun.receive(normalized,item.uuid.slice(4,8).toUpperCase())
+  }
   if (vendor && qringProbe && result.status !== 'raw') qringProbe.finish(result)
   if (vendor && qringHeart && !qringHeart.stopping) {
     const test = qringHeart
@@ -1105,11 +1113,17 @@ async function updateWake() {
   }
   diagnose()
 }
+function temperatureCharacteristics() {
+  const pairs = [[uuid(0x1809),uuid(0x2a1c)],[uuid(0x1809),uuid(0x2a1e)],[uuid(0x181a),uuid(0x2a6e)]]
+  return allCharacteristics().filter(item => (item.properties.read || canSubscribe(item)) &&
+    pairs.some(([service,characteristic]) => item.service.uuid === service && item.uuid === characteristic))
+}
 function suiteServices() {
   if (state !== 'connected') return suiteReport?.services ?? ''
   const marks = [
     ['標準心拍',getMeasurement('heartRate').length > 0],
     ['標準SpO₂',getMeasurement('oxygen').length > 0],
+    ['標準温度',temperatureCharacteristics().length > 0],
     ['QRing通信',!!qringChannel],
     ['Big Data',services.some(service => service.uuid === qring[1])]
   ]
@@ -1126,20 +1140,22 @@ function suiteValue(row) {
   return (row.min === row.max ? row.min : row.min + '〜' + row.max) + ' ' + row.unit
 }
 function renderSuite() {
-  const rows = suiteReport?.rows ?? suiteTrials.map(({label}) => ({label,status:'未実施'}))
+  const rows = suiteReport?.rows ?? [...suiteTrials,...sensorTrials].map(({label}) => ({label,status:'未実施'}))
   $('suite-results').replaceChildren(table(['試験','状態','値','最初〜最後の有効値','件数','30秒以降','45秒以降','応答数'],rows.map(row => [
     row.label,row.status,suiteValue(row),formatTrialRange(row.firstValue,row.lastValue),
     row.samples ?? '—',row.after30 ?? '—',row.after45 ?? '—',row.responses ?? '—'
   ]),''))
 }
-function startSuite() {
+function startSuite(sensors = false) {
   const channel = qringChannel
-  if ($('suite-start').disabled || !channel || document.hidden) return
+  if ($(sensors ? 'suite-sensors' : 'suite-start').disabled || document.hidden) return
+  const trials = sensors ? [suiteTrials[0], ...sensorTrials] : suiteTrials
   const run = {controller:new AbortController()}
   const report = {
     services:suiteServices(),firmware:values.get('firmware')?.value,status:'検証中',
-    rows:suiteTrials.map(({label}) => ({label,status:'未実施',responses:0,samples:0,after30:0,after45:0,
-      frames:{},valueFrames:{},invalid:0,maxGap:0,extraSent:0}))
+    sensors,rows:trials.map(({label}) => ({label,status:'未実施',responses:0,samples:0,after30:0,after45:0,
+      frames:{},valueFrames:{},invalid:0,maxGap:0,extraSent:0,
+      motion:{rest:{count:0,changes:0},motion:{count:0,changes:0}}}))
   }
   suiteRun = run
   suiteReport = report
@@ -1147,35 +1163,62 @@ function startSuite() {
   configureStatus()
   renderServices()
   renderSuite()
-  queueIO(() => executeSuite(run,channel,report))
+  queueIO(() => executeSuite(run,channel,report,trials))
 }
-async function executeSuite(run,channel,report) {
+async function executeSuite(run,channel,report,trials) {
   const signal = run.controller.signal
+  let vendorReady = false
   try {
     if (signal.aborted) return
-    if (!await stopMeasurement() || !await subscribe(channel.receive,'suite')) throw new Error('通知を準備できませんでした。')
-    for (const [index,spec] of suiteTrials.entries()) {
+    if (!await stopMeasurement()) throw new Error('前の測定を停止できませんでした。')
+    if (channel) vendorReady = await subscribe(channel.receive,'suite')
+    if (!report.sensors && !vendorReady) throw new Error('QRing通知を準備できませんでした。')
+    for (const [index,spec] of trials.entries()) {
       if (signal.aborted) break
-      if (index > 0 && report.rows[0].samples === 0) {
+      const row = report.rows[index]
+      if (!report.sensors && index > 0 && report.rows[0].samples === 0) {
         report.status = '電池応答を確認できず中止'
         break
       }
+      if (spec.mode !== 'standardTemperature' && !vendorReady) { row.status = 'QRing通知を利用できない'; continue }
+      if (spec.mode === 'motion' && !report.rows[0].samples) { row.status = '電池応答がなく未試験'; continue }
       run.mode = spec.mode
-      const row = report.rows[index]
-      $('suite-status').textContent = (index+1) + '/' + suiteTrials.length + ' ' + spec.label
-      await runSuiteTrial(spec,row,{
+      const title = (index+1) + '/' + trials.length + ' ' + spec.label
+      const update = () => {
+        if (spec.motionAt) {
+          const message = title + (row.phase === 'motion' ? ' · パッチをゆっくり傾けてください' : ' · パッチを静止させてください')
+          if ($('suite-status').textContent !== message) $('suite-status').textContent = message
+        }
+        renderSuite()
+      }
+      $('suite-status').textContent = title
+      let trial = spec
+      if (spec.mode === 'standardTemperature') {
+        run.temperature = temperatureCharacteristics()
+        if (!run.temperature.length) { row.status = '温度特性未検出'; continue }
+        trial = {...spec,prepare:async () => {
+          for (const item of run.temperature) {
+            if (signal.aborted) break
+            if (canSubscribe(item)) await subscribe(item,'suite')
+            if (item.properties.read) await readCharacteristic(item)
+          }
+        }}
+      }
+      await runSuiteTrial(trial,row,{
         signal,send:command => sendQring(channel,command),
         listen:fn => { run.receive = fn; return () => { run.receive = null; run.mode = null } },
-        onUpdate:renderSuite
+        onUpdate:update
       })
+      for (const item of run.temperature ?? []) await unsubscribe(item,'suite')
+      run.temperature = null
       writeEvent('qring-suite-result',JSON.stringify(row))
-      // Give the device time to settle after releasing an optical measurement.
       if (spec.stop && !signal.aborted) await new Promise(resolve => setTimeout(resolve,2000))
     }
   } catch (error) {
     if (!signal.aborted) report.status = '中止 · ' + err(error)
   } finally {
-    await unsubscribe(channel.receive,'suite')
+    if (channel) await unsubscribe(channel.receive,'suite')
+    for (const item of run.temperature ?? []) await unsubscribe(item,'suite')
     if (signal.aborted) report.status = '中断 · ' + run.reason
     else if (report.status === '検証中') report.status = '検証終了'
     $('suite-status').textContent = report.status
@@ -1192,8 +1235,8 @@ function clearSuiteCopy() {
 }
 async function copySuite() {
   if (!suiteReport) return
-  const {firmware,services,rows,status} = suiteReport
-  const lines = ['BLE Wearable Lab — QRing一括検証（時刻は各試験開始から）',status,firmware && 'ファームウェア ' + firmware,services]
+  const {firmware,services,rows,status,sensors} = suiteReport
+  const lines = ['BLE Wearable Lab — ' + (sensors ? '温度・加速度検証' : 'QRing一括検証') + '（時刻は各試験開始から）',status,firmware && 'ファームウェア ' + firmware,services]
   for (const row of rows) {
     if (row.status === '未実施') {
       lines.push('- ' + row.label + ' 未実施')
@@ -1206,6 +1249,10 @@ async function copySuite() {
     if (row.extraSent) parts.push('追加送信 ' + row.extraSent + '回')
     if (row.invalid) parts.push('形式不一致 ' + row.invalid + '件')
     if (row.detail) parts.push(row.detail)
+    if (row.motion.rest.count || row.motion.motion.count) {
+      parts.push('静止 ' + row.motion.rest.count + '件・変化 ' + row.motion.rest.changes + '回',
+        '動作 ' + row.motion.motion.count + '件・変化 ' + row.motion.motion.changes + '回')
+    }
     if (Object.keys(row.frames).length) {
       parts.push('通知先頭 ' + Object.entries(row.frames).map(([key,count]) => key + '=' + count).join(', '))
     }
@@ -1245,7 +1292,8 @@ action('qring-repeat',deviceCall(startQringRepeat))
 action('qring-oxygen',deviceCall(() => startQringHeart('oxygen')))
 action('qring-stop',deviceCall(() => stopQringHeart('手動停止')))
 action('qring-copy',copyQringReport)
-action('suite-start',startSuite)
+action('suite-start',() => startSuite())
+action('suite-sensors',() => startSuite(true))
 action('suite-stop',() => abortSuite('手動中止'))
 action('suite-copy',copySuite)
 action('demo',startDemo)

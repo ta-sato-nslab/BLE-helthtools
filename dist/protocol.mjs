@@ -72,6 +72,25 @@ export function parsePacket(serviceUuid, characteristicUuid, view) {
     }
     return result('ok', readings, readings.map(r => `${r.metric}: ${r.value} ${r.unit}`).join(', '));
   }
+  if (service === uuid('181a') && characteristic === uuid('2a6e')) {
+    if (view.byteLength !== 2) return invalid('Environmental Temperature must be two bytes');
+    const value = view.getInt16(0, true);
+    return value === -32768 ? result('pending', [], 'Temperature unavailable') : decoded(value / 100, 'temperature', '°C');
+  }
+  if (service === uuid('1809') && [uuid('2a1c'), uuid('2a1e')].includes(characteristic)) {
+    if (view.byteLength < 5) return invalid('Temperature Measurement is too short');
+    const flags = view.getUint8(0);
+    const expected = 5 + (flags & 2 ? 7 : 0) + (flags & 4 ? 1 : 0);
+    if (view.byteLength !== expected) return invalid('Unexpected Temperature Measurement length');
+    const raw = view.getUint32(1, true);
+    let mantissa = raw & 0xffffff;
+    if (raw <= 0xffffff && [0x7ffffe,0x7fffff,0x800000,0x800001,0x800002].includes(mantissa)) {
+      return result('pending', [], 'Temperature unavailable');
+    }
+    if (mantissa & 0x800000) mantissa -= 0x1000000;
+    const value = mantissa * 10 ** view.getInt8(4);
+    return decoded(value, 'temperature', flags & 1 ? '°F' : '°C');
+  }
   if (characteristic === C.battery && service === S.battery) {
     if (view.byteLength !== 1) return invalid('Battery Level must be one byte');
     const level = view.getUint8(0);

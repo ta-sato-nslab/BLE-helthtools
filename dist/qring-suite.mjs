@@ -12,6 +12,13 @@ export const suiteTrials = [
   {label:'当日の心拍履歴（応答確認）', mode:'history', start:'heartHistory', duration:5000}
 ]
 
+export const sensorTrials = [
+  {label:'標準BLE温度', mode:'standardTemperature', duration:15_000},
+  {label:'QRing温度イベント候補（73 05）', mode:'temperatureEvent', duration:20_000},
+  {label:'加速度生データ候補（A1 03）', mode:'motion', start:'motionStart', stop:'motionStop',
+    duration:24_000, motionAt:12_000}
+]
+
 function delay(ms, signal) {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return }
@@ -41,6 +48,13 @@ export async function runSuiteTrial(spec, row, {send, listen, signal, onUpdate, 
     row.firstRx ??= offset
     row.lastRx = offset
     row.responses++
+    if (spec.motionAt && reply.payload) {
+      const phase = offset < spec.motionAt ? 'rest' : 'motion'
+      const block = row.motion[phase]
+      block.count++
+      if (block.previous != null && block.previous !== reply.payload) block.changes++
+      block.previous = reply.payload
+    }
     if (reply.status === 'error') {
       deviceError = true
       row.detail = reply.summary
@@ -68,12 +82,19 @@ export async function runSuiteTrial(spec, row, {send, listen, signal, onUpdate, 
     if (signal.aborted) { row.status = '中断'; return }
     row.status = '測定中'
     onUpdate()
-    started = true
-    await send(spec.start)
-    let due = spec.extraAt ?? spec.duration
+    if (spec.start) {
+      started = true
+      await send(spec.start)
+    }
+    await spec.prepare?.()
+    let due = spec.extraAt ?? spec.motionAt ?? spec.duration
     while (!window.signal.aborted) {
       await wait(Math.max(0,Math.min(due,spec.duration) - (clock() - start)),window.signal)
       if (window.signal.aborted || clock() - start >= spec.duration) break
+      if (spec.motionAt && due === spec.motionAt) {
+        row.phase = 'motion'
+        onUpdate()
+      }
       if (spec.extra) {
         await send(spec.extra)
         row.extraSent++
@@ -84,7 +105,8 @@ export async function runSuiteTrial(spec, row, {send, listen, signal, onUpdate, 
     if (signal.aborted) row.status = '中断'
     else if (deviceError) row.status = '機器エラー'
     else if (row.samples) row.status = '有効値あり'
-    else if (spec.mode === 'history' && row.responses) row.status = '応答あり・内容未解析'
+    else if (spec.motionAt && row.responses) row.status = '加速度候補あり・軸未確定'
+    else if ((spec.mode === 'history' || spec.mode === 'temperatureEvent') && row.responses) row.status = '応答あり・内容未解析'
     else if (row.responses) row.status = '有効値なし'
     else if (row.invalid) row.status = '形式不一致'
     else if (Object.keys(row.frames).length) row.status = '別形式の通知あり'
