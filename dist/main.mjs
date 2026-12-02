@@ -107,8 +107,8 @@ let wakeLock = null
 
 // ライブバッファ（各スロットの最新値・直近2分の履歴を保持し、グラフは直近60秒を表示）
 const liveData = {
-  y27: { heartRate: [], oxygen: [], motionActivity: [], latest: {}, lastMotionHex: '' },
-  oura: { heartRate: [], ibi: [], temperature: [], latest: {} },
+  y27: { heartRate: [], oxygen: [], motionG: [], latest: {}, latestMotion: null, lastMotionHex: '' },
+  oura: { heartRate: [], ibi: [], temperature: [], motionG: [], latest: {}, latestMotion: null, lastMotionHex: '' },
 }
 
 // カード DOM キャッシュ（毎秒のちらつきを防ぎ、個別キャンバスを滑らかに更新）
@@ -161,6 +161,7 @@ function handleReading(item) {
   const bucket = liveData[item.slot]
   if (bucket) {
     bucket.latest[item.metric] = { value: item.value, unit: item.unit, t: item.t }
+    if (item.motion) bucket.latestMotion = item.motion
     if (item.rawHex) bucket.lastMotionHex = item.rawHex
     if (Array.isArray(bucket[item.metric])) {
       bucket[item.metric].push({ t: item.t, v: item.value })
@@ -330,8 +331,8 @@ function selectTab(tab) {
 function slotsForLiveMode() {
   const connected = hub.connectedSlots
   if (!connected.length) return []
-  if (liveMode === 'heart') return connected
-  if (liveMode === 'oxygen' || liveMode === 'motion') {
+  if (liveMode === 'heart' || liveMode === 'motion') return connected
+  if (liveMode === 'oxygen') {
     return connected.includes('y27') ? ['y27'] : []
   }
   if (liveMode === 'oura') {
@@ -389,15 +390,16 @@ function drawSingleChart(canvas, points, { color, unit = 'BPM', windowMs = WINDO
   ctx.textBaseline = 'middle'
 
   const yTicks = 3
+  const showDecimal = (maxY - minY) <= 5
   for (let i = 0; i <= yTicks; i++) {
     const ratio = i / yTicks
     const y = pad.top + ph * ratio
-    const val = Math.round(maxY - (maxY - minY) * ratio)
+    const val = maxY - (maxY - minY) * ratio
     ctx.beginPath()
     ctx.moveTo(pad.left, y)
     ctx.lineTo(w - pad.right, y)
     ctx.stroke()
-    ctx.fillText(String(val), pad.left - 5, y)
+    ctx.fillText(showDecimal ? val.toFixed(1) : String(Math.round(val)), pad.left - 5, y)
   }
 
   // 時間軸ラベル
@@ -488,6 +490,30 @@ function createVitalCardDOM(slot) {
   mainRow.append(hero, statsWrap)
   card.append(mainRow)
 
+  // 加速度 3軸センターゼロバー（motion モード時のみ表示）
+  const axesWrap = el('div', null, 'axes-bars')
+  axesWrap.hidden = true
+  const axisFills = {}
+  const axisVals = {}
+  for (const axis of ['x', 'y', 'z']) {
+    const row = el('div', null, 'axis-row')
+    const head = el('div', null, 'axis-head')
+    const nameEl = el('span', axis.toUpperCase())
+    const valEl = el('span', '0.00G')
+    head.append(nameEl, valEl)
+    const track = el('div', null, 'axis-track')
+    const center = el('div', null, 'axis-center')
+    const fill = el('div', null, 'axis-fill')
+    fill.style.left = '50%'
+    fill.style.width = '0%'
+    track.append(center, fill)
+    row.append(head, track)
+    axesWrap.append(row)
+    axisFills[axis] = fill
+    axisVals[axis] = valEl
+  }
+  card.append(axesWrap)
+
   const chartWrap = el('div', null, 'card-chart-wrap')
   const canvas = document.createElement('canvas')
   chartWrap.append(canvas)
@@ -497,7 +523,7 @@ function createVitalCardDOM(slot) {
   rawHex.hidden = true
   card.append(rawHex)
 
-  return { card, wearer, zone, icon, value, unit, statsWrap, canvas, rawHex }
+  return { card, wearer, zone, icon, value, unit, statsWrap, axesWrap, axisFills, axisVals, canvas, rawHex }
 }
 
 function ensureLiveCardStructure() {
@@ -561,10 +587,20 @@ function updateLiveCards() {
   const targetSlots = ensureLiveCardStructure()
   const nowMs = Date.now()
 
-  // 心拍モード時は表示中すべてのデバイスの直近60秒データから共通の縦軸レンジ（55〜110固定＋連動拡張）を算出
+  // 心拍モード時は 55〜110 BPM 固定＋連動拡張、加速度モード時は 0〜1.5G 固定＋連動拡張
   const sharedHeartRange = liveMode === 'heart'
     ? computeHeartRateRange(targetSlots.map(s => sliceWindow(liveData[s].heartRate, nowMs, WINDOW_MS)))
-    : null
+    : liveMode === 'motion'
+      ? (() => {
+          let maxG = 1.5
+          for (const s of targetSlots) {
+            for (const pt of sliceWindow(liveData[s].motionG, nowMs, WINDOW_MS)) {
+              if (pt.v > maxG) maxG = Math.ceil((pt.v + 0.2) * 2) / 2
+            }
+          }
+          return { minY: 0, maxY: maxG }
+        })()
+      : null
 
   for (const slot of targetSlots) {
     const ref = cardRefs.get(slot)
@@ -612,22 +648,35 @@ function updateLiveCards() {
       ])
       ref.rawHex.hidden = true
     } else if (liveMode === 'motion') {
-      mainVal = data.latest.motionActivity?.value ?? null
-      ref.zone.hidden = true
+      const m = data.latestMotion
+      mainVal = m ? m.motionG.toFixed(2) : null
+      ref.zone.hidden = false
+      ref.zone.textContent = m ? m.direction : '待機中（静止で自動較正）'
+      ref.zone.dataset.zone = m?.isStill ? 'chill' : (m?.motionG >= 0.4 ? 'excite' : 'warm')
       ref.icon.textContent = '⚡'
       ref.icon.className = 'heart-icon'
-      unitText = '動き値'
-      series = sliceWindow(data.motionActivity, nowMs, WINDOW_MS)
-      const st = numericStats(series.map(p => p.v))
+      unitText = 'G (動き)'
+      series = sliceWindow(data.motionG, nowMs, WINDOW_MS)
       renderMiniStats(ref.statsWrap, [
-        ['最大', st.max ?? '—'],
-        ['電池', bat != null ? `${bat}%` : '—'],
+        ['傾き', m ? `${m.tiltDeg}°` : '—'],
+        ['上下', m ? `${m.verticalG >= 0 ? '+' : ''}${m.verticalG}G` : '—'],
+        ['較正', m ? `${m.calibrationCount}回` : '未'],
       ])
+      ref.axesWrap.hidden = false
+      for (const axis of ['x', 'y', 'z']) {
+        const val = m ? m.g[axis] : 0
+        ref.axisVals[axis].textContent = `${val >= 0 ? '+' : ''}${val.toFixed(2)}G`
+        const clamped = Math.max(-1.5, Math.min(1.5, val))
+        const pct = (Math.abs(clamped) / 1.5) * 50
+        ref.axisFills[axis].style.left = clamped >= 0 ? '50%' : `${50 - pct}%`
+        ref.axisFills[axis].style.width = `${pct}%`
+      }
       ref.rawHex.hidden = !data.lastMotionHex
-      ref.rawHex.textContent = data.lastMotionHex ? `A1 03 生HEX: ${data.lastMotionHex}` : ''
+      ref.rawHex.textContent = data.lastMotionHex ? `生データ: ${data.lastMotionHex}` : ''
     } else {
       mainVal = data.latest.ibi?.value ?? null
       ref.zone.hidden = true
+      ref.axesWrap.hidden = true
       ref.icon.textContent = '💍'
       ref.icon.className = 'heart-icon'
       unitText = 'ms IBI'
@@ -640,6 +689,8 @@ function updateLiveCards() {
       ])
       ref.rawHex.hidden = true
     }
+
+    if (liveMode !== 'motion') ref.axesWrap.hidden = true
 
     ref.value.textContent = mainVal != null ? String(mainVal) : '—'
     ref.unit.textContent = unitText
@@ -698,8 +749,20 @@ function renderLiveControls(slots) {
       () => (on ? hub.oura.stopHeart() : hub.oura.startHeart()),
       !hub.oura.authenticated
     )
+    const motOn = hub.oura.motionActive
+    addBtn(
+      motOn ? 'Oura 加速度停止' : 'Oura 加速度開始',
+      motOn ? 'danger small' : 'small',
+      () => (motOn ? hub.oura.stopMotion() : hub.oura.startMotion()),
+      !hub.oura.authenticated
+    )
     addBtn('Oura 体温取得', 'ghost small', () => hub.oura.readTemperature(), !hub.oura.authenticated)
   }
+
+  addBtn('🔄 姿勢リセット', 'ghost small', () => {
+    hub.resetMotionCalibration('all')
+    showToast('基準姿勢をリセットしました。数秒静止すると自動で重力較正されます。')
+  })
 
   if (hub.isDemo) {
     addBtn('デモ終了', 'ghost small', () => hub.stopDemo())
@@ -769,6 +832,7 @@ async function startRecording({ autoStartStreams = false } = {}) {
     if (hub.oura.connected && hub.oura.authenticated) {
       if ($('opt-oura-battery').checked) tasks.push(hub.oura.readBattery().catch(() => {}))
       if ($('opt-oura-hr').checked) tasks.push(hub.oura.startHeart().catch(e => showToast(e.message, true)))
+      if ($('opt-oura-motion').checked) tasks.push(hub.oura.startMotion().catch(e => showToast(e.message, true)))
       if ($('opt-oura-temp').checked) tasks.push(hub.oura.readTemperature().catch(() => {}))
     }
     await Promise.allSettled(tasks)
@@ -807,6 +871,7 @@ async function stopRecording({ stopStreams = false } = {}) {
     await Promise.allSettled([
       hub.y27.connected ? hub.y27.stopAll() : Promise.resolve(),
       hub.oura.connected && hub.oura.heartActive ? hub.oura.stopHeart() : Promise.resolve(),
+      hub.oura.connected && hub.oura.motionActive ? hub.oura.stopMotion() : Promise.resolve(),
     ])
   }
 

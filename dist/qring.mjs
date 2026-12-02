@@ -91,3 +91,23 @@ export function recordHeartNotification(result, status, elapsedMs) {
     if (elapsedMs >= 30_000) result.samplesAfter30s++
   }
 }
+
+/**
+ * QRing / COLMI R02 系の加速度フレーム（A1 03）から 12-bit 符号付き 3軸 (x, y, z) を抽出する。
+ * 配置: [2..3]=Y, [4..5]=Z, [6..7]=X（各 12-bit 2の補数 -2048..2047）
+ */
+export function parseQringMotionAxes(view) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  if (bytes.length !== 16 || bytes[0] !== 0xa1 || bytes[1] !== 0x03 || bytes[15] !== checksum(bytes)) {
+    return null
+  }
+  const signed12 = (hi, lo) => {
+    const raw = ((hi << 4) | (lo & 0x0f)) & 0x0fff
+    return raw & 0x800 ? raw - 0x1000 : raw
+  }
+  return {
+    y: signed12(bytes[2], bytes[3]),
+    z: signed12(bytes[4], bytes[5]),
+    x: signed12(bytes[6], bytes[7]),
+  }
+}

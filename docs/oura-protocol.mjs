@@ -11,7 +11,36 @@ export const commands = {
   heartSubscribe: [0x2f,0x03,0x26,0x02,0x02],
   heartUnsubscribe: [0x2f,0x03,0x26,0x02,0x00],
   heartStart: [0x2f,0x03,0x22,0x02,0x03],
-  heartStop: [0x2f,0x03,0x22,0x02,0x01]
+  heartStop: [0x2f,0x03,0x22,0x02,0x01],
+  acmStop: [0x06,0x04,0x00,0x00,0x00,0x00]
+}
+
+/** Oura リアルタイム加速度ストリーム（ACM, bitmask=0x20）開始コマンドを生成する */
+export function acmStartRequest(maxDurationMin = 10, delay = 0) {
+  const mins = Math.max(1, Math.min(60, Math.floor(maxDurationMin)))
+  const cmd = new Uint8Array([0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, delay & 0xff])
+  new DataView(cmd.buffer).setUint16(6, mins, true)
+  return cmd
+}
+
+/** Oura ACM 通知フレーム（tag 0x33）から 1〜2 件の 3軸サンプル (x, y, z: i16 LE) をデコードする */
+export function parseAcmFrame(view) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  if (bytes.length < 10 || bytes[0] !== 0x33) return []
+  const dv = new DataView(view.buffer, view.byteOffset, view.byteLength)
+  const samples = [{
+    x: dv.getInt16(4, true),
+    y: dv.getInt16(6, true),
+    z: dv.getInt16(8, true),
+  }]
+  if (bytes.length >= 16) {
+    samples.push({
+      x: dv.getInt16(10, true),
+      y: dv.getInt16(12, true),
+      z: dv.getInt16(14, true),
+    })
+  }
+  return samples
 }
 
 export function decodeFrames(view) {

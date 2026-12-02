@@ -7,6 +7,7 @@ import {
   QRING_WRITE,
   QRING_NOTIFY,
   parseQringReply,
+  parseQringMotionAxes,
   qringRequest,
 } from './qring.mjs'
 import {
@@ -14,6 +15,8 @@ import {
   OURA_WRITE,
   OURA_NOTIFY,
   commands as ouraCommands,
+  acmStartRequest,
+  parseAcmFrame,
   decodeFrames,
   firmwareInfo,
   batteryInfo,
@@ -23,6 +26,7 @@ import {
   temperatureRequest,
   temperatureReadings,
 } from './oura-protocol.mjs'
+import { MotionTracker } from './motion-tracker.mjs'
 
 const STANDARD_SERVICES = [0x180d, 0x180f, 0x180a, 0x1822, 0x1809, 0x181a].map(v => uuid(v))
 const QRING_BIG_DATA = 'de5bf728-d711-4e47-af26-65e3012a5dc7'
@@ -32,16 +36,6 @@ const hexByte = v => v.toString(16).padStart(2, '0').toUpperCase()
 const bytesToHex = bytes => Array.from(bytes, hexByte).join(' ')
 const validOuraKey = v => typeof v === 'string' && /^[a-f0-9]{32}$/i.test(v)
 const authRequired = frame => frame.subtag === 0x2f && frame.payload[1] === 1
-
-/** 加速度生データ（6バイト）から表示用の合成変化量（activity 指標）を算出する（軸・単位の断定はせず表示用のみ） */
-function motionActivityFromBytes(bytes) {
-  if (bytes.length < 8) return 0
-  const dv = new DataView(bytes.buffer, bytes.byteOffset + 2, 6)
-  const a = dv.getInt16(0, true)
-  const b = dv.getInt16(2, true)
-  const c = dv.getInt16(4, true)
-  return Math.round(Math.hypot(a, b, c))
-}
 
 /**
  * Y27 / QRing（＋標準BLEフォールバック）コントローラ
@@ -60,7 +54,7 @@ class Y27Controller {
     this.battery = null
     this.batteryStatus = null
     this.info = {}
-    this.lastActivity = null
+    this.motionTracker = new MotionTracker({ minSamples: 4, windowMs: 3500 })
     this.onNotify = event => this.handleNotify(event.target.value)
     this.onDisconnect = () => this.handleDisconnect()
   }
@@ -298,10 +292,11 @@ class Y27Controller {
     this.hub.emitPacket(this.slot, 'rx', QRING_NOTIFY, hex, parsed.summary)
 
     if (mode === 'motion' && parsed.status === 'reply') {
-      const activity = motionActivityFromBytes(bytes)
-      const delta = this.lastActivity == null ? 0 : Math.abs(activity - this.lastActivity)
-      this.lastActivity = activity
-      this.hub.emitReading(this.slot, 'motionActivity', delta, 'raw', { rawHex: parsed.payload })
+      const axes = parseQringMotionAxes(view)
+      if (axes) {
+        const motion = this.motionTracker.push(axes.x, axes.y, axes.z, Date.now())
+        this.hub.emitMotion(this.slot, motion, parsed.payload)
+      }
       return
     }
 
@@ -365,6 +360,9 @@ class OuraController {
     this.battery = null
     this.heartActive = false
     this.heartStopping = false
+    this.motionActive = false
+    this.motionTracker = new MotionTracker({ minSamples: 10, windowMs: 1800 })
+    this.lastMotionEmitMs = 0
     this.cursor = 0
     this.pending = null
     this.onPacket = event => this.receive(event.target.value)
@@ -483,6 +481,27 @@ class OuraController {
   }
 
   receive(view) {
+    // Oura リアルタイム加速度（ACM, tag 0x33）は独自長フォーマットのため専用パーサーで先に処理する
+    const firstByte = view.byteLength ? view.getUint8(0) : -1
+    if (firstByte === 0x33) {
+      const samples = parseAcmFrame(view)
+      if (samples.length) {
+        const nowMs = Date.now()
+        let latest = null
+        for (const s of samples) {
+          latest = this.motionTracker.push(s.x, s.y, s.z, nowMs)
+        }
+        // 高頻度（〜50Hz）のためトラッカーには全サンプルを入れ、UI・ログ発行は約10Hzにスロットル
+        if (latest && nowMs - this.lastMotionEmitMs >= 100) {
+          this.lastMotionEmitMs = nowMs
+          const raw = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+          this.hub.emitPacket(this.slot, 'rx', OURA_NOTIFY, bytesToHex(raw), 'Oura ACM 0x33')
+          this.hub.emitMotion(this.slot, latest, bytesToHex(raw.subarray(4, Math.min(10, raw.length))))
+        }
+      }
+      return
+    }
+
     for (const frame of decodeFrames(view)) {
       // 認証系フレームはログに出さず応答処理のみ行う
       if (frame.tag === 0x25 || (frame.tag === 0x2f && [0x2b, 0x2c, 0x2d, 0x2e].includes(frame.subtag))) {
@@ -642,6 +661,37 @@ class OuraController {
     }
   }
 
+  async startMotion(maxDurationMin = 10) {
+    if (this.state === 'demo') {
+      this.motionActive = true
+      this.hub.emitState()
+      return
+    }
+    if (!this.authenticated) throw new Error('先に Oura のアプリ認証を行ってください。')
+    if (this.motionActive) return
+    this.motionTracker.resetCalibration()
+    await this.write(acmStartRequest(maxDurationMin, 0))
+    this.motionActive = true
+    this.hub.emitEvent(this.slot, 'measure', `Oura リアルタイム加速度（ACM）を開始（最大${maxDurationMin}分）`)
+    this.hub.emitState()
+  }
+
+  async stopMotion() {
+    if (!this.motionActive) return
+    if (this.state === 'demo') {
+      this.motionActive = false
+      this.hub.emitState()
+      return
+    }
+    try {
+      await this.write(ouraCommands.acmStop).catch(() => {})
+    } finally {
+      this.motionActive = false
+      this.hub.emitEvent(this.slot, 'measure', 'Oura リアルタイム加速度（ACM）を停止')
+      this.hub.emitState()
+    }
+  }
+
   async readTemperature() {
     if (this.state === 'demo') {
       const val = Math.round((36.3 + Math.random() * 0.6) * 100) / 100
@@ -681,6 +731,7 @@ class OuraController {
     this.authenticated = false
     this.heartActive = false
     this.heartStopping = false
+    this.motionActive = false
     this.pending?.reject(new Error('Oura の BLE 接続が切れました。'))
     this.pending = null
   }
@@ -690,10 +741,12 @@ class OuraController {
       this.state = 'idle'
       this.authenticated = false
       this.heartActive = false
+      this.motionActive = false
       this.battery = null
       this.hub.emitState()
       return
     }
+    if (this.motionActive) await this.stopMotion().catch(() => {})
     if (this.heartActive) await this.stopHeart().catch(() => {})
     if (this.device?.gatt?.connected) {
       this.device.gatt.disconnect()
@@ -748,6 +801,24 @@ export class BleHub {
     })
   }
 
+  /** 重力ベース向き付き加速度データを一括発行する */
+  emitMotion(slot, motion, rawHex = '') {
+    if (!motion) return
+    const extra = { motion, rawHex }
+    this.emitReading(slot, 'motionG', motion.motionG, 'G', extra)
+    this.emitReading(slot, 'tiltDeg', motion.tiltDeg, 'deg', { motion })
+    this.emitReading(slot, 'verticalG', motion.verticalG, 'G', { motion })
+    this.emitReading(slot, 'accelX', motion.g.x, 'G', { motion })
+    this.emitReading(slot, 'accelY', motion.g.y, 'G', { motion })
+    this.emitReading(slot, 'accelZ', motion.g.z, 'G', { motion })
+  }
+
+  resetMotionCalibration(slot = 'all') {
+    if (slot === 'all' || slot === 'y27') this.y27.motionTracker.resetCalibration()
+    if (slot === 'all' || slot === 'oura') this.oura.motionTracker.resetCalibration()
+    this.emitEvent(slot, 'calibrate', '加速度の基準姿勢をリセットしました（静止で自動較正）')
+  }
+
   emitPacket(slot, direction, characteristic, hex, summary = '') {
     this.onPacket?.({
       slot,
@@ -781,6 +852,7 @@ export class BleHub {
       this.y27.battery = 86
       this.y27.activeModes.add('stream')
       this.y27.activeModes.add('motion')
+      this.y27.motionTracker.resetCalibration()
       this.emitReading('y27', 'battery', 86, '%')
     }
     if (mode === 'dual' || mode === 'oura') {
@@ -788,6 +860,8 @@ export class BleHub {
       this.oura.authenticated = true
       this.oura.battery = { percent: 74, chargingProgress: 0, recommended: false }
       this.oura.heartActive = true
+      this.oura.motionActive = true
+      this.oura.motionTracker.resetCalibration()
       this.emitReading('oura', 'battery', 74, '%')
       this.emitReading('oura', 'temperature', 36.52, '°C')
     }
@@ -797,6 +871,10 @@ export class BleHub {
     this.demoTimer = setInterval(() => {
       this.demoTick++
       const phase = this.demoTick * 0.22
+      const nowMs = Date.now()
+      // 最初の5秒間は静止状態（自動キャリブレーション発動を確認できる）→ その後ゆっくり傾き＆動き
+      const cycle = this.demoTick % 20
+      const isRest = cycle < 6
 
       if (this.y27.state === 'demo') {
         if (this.y27.activeModes.has('stream')) {
@@ -808,22 +886,37 @@ export class BleHub {
           this.emitReading('y27', 'oxygen', spo2, '%')
         }
         if (this.y27.activeModes.has('motion')) {
-          const act = Math.round(120 + Math.abs(Math.sin(phase * 1.6)) * 420 + Math.random() * 90)
-          const rawHex = `${hexByte((act >> 8) & 0xff)} ${hexByte(act & 0xff)} 00 42 FF E1`
-          this.emitPacket('y27', 'rx', QRING_NOTIFY, `A1 03 ${rawHex} 00 00 00 00 00 00 00 00`, '加速度候補（デモ）')
-          this.emitReading('y27', 'motionActivity', act, 'raw', { rawHex })
+          const tiltRad = isRest ? 0 : Math.sin(phase * 1.1) * 0.65
+          const shake = isRest ? (Math.random() - 0.5) * 8 : Math.sin(phase * 2.4) * 140
+          const x = Math.round(512 * Math.sin(tiltRad) + (Math.random() - 0.5) * 6)
+          const y = Math.round((isRest ? 0 : Math.cos(phase * 1.3) * 120) + (Math.random() - 0.5) * 6)
+          const z = Math.round(512 * Math.cos(tiltRad) + shake)
+          const motion = this.y27.motionTracker.push(x, y, z, nowMs)
+          const rawHex = `demo x=${x} y=${y} z=${z}`
+          this.emitMotion('y27', motion, rawHex)
         }
       }
 
-      if (this.oura.state === 'demo' && this.oura.heartActive) {
-        const oBpm = Math.round(72 + Math.cos(phase * 0.85) * 19 + Math.sin(phase * 1.9) * 8 + (Math.random() - 0.5) * 3)
-        const clamped = Math.max(50, Math.min(145, oBpm))
-        const ibi = Math.round(60_000 / clamped)
-        this.emitReading('oura', 'heartRate', clamped, 'bpm')
-        this.emitReading('oura', 'ibi', ibi, 'ms')
-        if (this.demoTick % 15 === 0) {
-          const temp = Math.round((36.4 + Math.sin(phase * 0.2) * 0.25) * 100) / 100
-          this.emitReading('oura', 'temperature', temp, '°C')
+      if (this.oura.state === 'demo') {
+        if (this.oura.heartActive) {
+          const oBpm = Math.round(72 + Math.cos(phase * 0.85) * 19 + Math.sin(phase * 1.9) * 8 + (Math.random() - 0.5) * 3)
+          const clamped = Math.max(50, Math.min(145, oBpm))
+          const ibi = Math.round(60_000 / clamped)
+          this.emitReading('oura', 'heartRate', clamped, 'bpm')
+          this.emitReading('oura', 'ibi', ibi, 'ms')
+          if (this.demoTick % 15 === 0) {
+            const temp = Math.round((36.4 + Math.sin(phase * 0.2) * 0.25) * 100) / 100
+            this.emitReading('oura', 'temperature', temp, '°C')
+          }
+        }
+        if (this.oura.motionActive) {
+          const tiltRad = isRest ? 0 : Math.cos(phase * 0.9) * 0.55
+          const shake = isRest ? (Math.random() - 0.5) * 15 : Math.cos(phase * 2.1) * 260
+          const x = Math.round(1000 * Math.sin(tiltRad) + (Math.random() - 0.5) * 12)
+          const y = Math.round((isRest ? 0 : Math.sin(phase * 1.5) * 240) + (Math.random() - 0.5) * 12)
+          const z = Math.round(1000 * Math.cos(tiltRad) + shake)
+          const motion = this.oura.motionTracker.push(x, y, z, nowMs)
+          this.emitMotion('oura', motion, `demo x=${x} y=${y} z=${z}`)
         }
       }
     }, 1000)
@@ -843,6 +936,7 @@ export class BleHub {
       this.oura.state = 'idle'
       this.oura.authenticated = false
       this.oura.heartActive = false
+      this.oura.motionActive = false
       this.oura.battery = null
     }
     this.emitState()

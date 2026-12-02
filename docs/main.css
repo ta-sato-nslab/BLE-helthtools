@@ -710,6 +710,59 @@ button.icon-only {
   color: var(--text-muted);
 }
 
+/* 加速度 3軸センターゼロバー */
+.axes-bars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.35rem;
+}
+
+.axis-row {
+  background: var(--surface-soft);
+  border-radius: 10px;
+  padding: 0.25rem 0.45rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+}
+
+.axis-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.axis-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.axis-center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--text-muted);
+  opacity: 0.45;
+}
+
+.axis-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  transition: left 0.12s ease, width 0.12s ease;
+}
+
+.vital-card.y27 .axis-fill { background: var(--y27-color); }
+.vital-card.oura .axis-fill { background: var(--oura-color); }
+
 /* 共通パネル */
 .panel {
   background: var(--surface);
